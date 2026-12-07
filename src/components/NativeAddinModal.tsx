@@ -24,16 +24,17 @@ interface NativeAddinModalProps {
   isOpen: boolean;
   onClose: () => void;
   onLaunchWordSimulator: () => void;
+  onLaunchLiveTaskpane?: () => void;
 }
 
 export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
   isOpen,
   onClose,
   onLaunchWordSimulator,
+  onLaunchLiveTaskpane,
 }) => {
   const [activeTab, setActiveTab] = useState<'word' | 'excel' | 'acrobat' | 'gdocs'>('word');
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
 
   if (!isOpen) return null;
 
@@ -83,12 +84,6 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  };
-
-  const handleCopyCodeSnippet = (code: string) => {
-    navigator.clipboard.writeText(code);
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
   };
 
   return (
@@ -205,30 +200,30 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
                 <div className="p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl">
                   <div className="flex items-center gap-2 text-blue-900 font-bold text-xs">
                     <CheckCircle2 className="w-4 h-4 text-blue-600" />
-                    <span>In-Place Live Highlighting</span>
+                    <span>Word Tables &amp; OOXML Indexing</span>
                   </div>
                   <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                    Clicking any issue in the taskpane instantly jumps to and highlights the exact run in your real Word document.
+                    Reads Word headings, lists, and multi-column tables via Word OOXML so table math, timelines, and cross-checks run natively inside Word.
                   </p>
                 </div>
 
                 <div className="p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl">
                   <div className="flex items-center gap-2 text-blue-900 font-bold text-xs">
                     <CheckCircle2 className="w-4 h-4 text-blue-600" />
-                    <span>1-Click Native Text Replace</span>
+                    <span>Atomic Fixes &amp; Margin Comments</span>
                   </div>
                   <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                    Replaces incorrect text via Word.run without altering surrounding fonts, line spacing, margins, or paragraph styles.
+                    Apply single or batch Word.run replacements without altering styles, or insert native Word review comments on complex findings.
                   </p>
                 </div>
 
                 <div className="p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl">
                   <div className="flex items-center gap-2 text-blue-900 font-bold text-xs">
                     <CheckCircle2 className="w-4 h-4 text-blue-600" />
-                    <span>Native Word PDF &amp; Print</span>
+                    <span>Gemini AI &amp; Custom Dictionary</span>
                   </div>
                   <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                    Save as .docx or export to .pdf directly through Microsoft Word's own high-precision print engine.
+                    Includes Gemini 4 Flash deep audit, strict assurance presets, and persistent custom ignored terms right inside the Word taskpane.
                   </p>
                 </div>
               </div>
@@ -236,9 +231,9 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
               {/* Action Bar: Download & Copy Manifest */}
               <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div>
-                  <h4 className="text-xs font-bold text-slate-800">Microsoft Office Add-in Manifest (.xml)</h4>
+                  <h4 className="text-xs font-bold text-slate-800">Microsoft Word Add-in Manifest v2.0 (.xml)</h4>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Production-ready XML manifest pre-configured for your active workspace URL
+                    HTTPS-normalized XML with PNG ribbon icons and WordApi requirements, pre-configured for this workspace
                   </p>
                 </div>
                 <div className="flex items-center gap-2 w-full sm:w-auto">
@@ -306,32 +301,55 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
                       <li>Click <strong className="text-slate-800">DocuVerify QA Assistant</strong> to launch the native taskpane!</li>
                     </ol>
                   </div>
+                  {/* Method C: Microsoft 365 Admin Center */}
+                  <div className="md:col-span-2 p-4 border border-indigo-200 rounded-xl bg-indigo-50/40 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-indigo-700" />
+                      <h5 className="text-xs font-bold text-indigo-950">Option 3: Organization-Wide Deployment (Microsoft 365 Admin Center)</h5>
+                    </div>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      In <strong className="text-slate-800">Microsoft 365 Admin Center &gt; Settings &gt; Integrated Apps &gt; Upload custom apps</strong>, choose <em>Office Add-in</em> and upload <code className="bg-white px-1 py-0.5 rounded border border-indigo-100 text-indigo-700 font-mono text-[11px]">DocuVerify_Word_Manifest.xml</code> (or paste the HTTPS manifest URL) to roll out the <strong>DocuVerify QA</strong> ribbon tab to all Microsoft Word users.
+                    </p>
+                  </div>
                 </div>
               </div>
 
-              {/* Try Interactive Simulator Callout */}
-              <div className="p-4 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-xl flex items-center justify-between gap-4">
+              {/* Try Interactive Simulator / Live Taskpane Callout */}
+              <div className="p-4 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
                   <div className="w-9 h-9 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
                     <Monitor className="w-5 h-5" />
                   </div>
                   <div>
-                    <h5 className="text-xs font-bold text-blue-950">Want to test before installing?</h5>
+                    <h5 className="text-xs font-bold text-blue-950">Preview Word Experience Before Deploying</h5>
                     <p className="text-[11px] text-blue-800 mt-0.5">
-                      Launch our interactive Microsoft Word Simulator right here to see live taskpane highlights &amp; in-place Word fixes!
+                      Test the simulated Word ribbon &amp; table highlighting or open the live Office.js Taskpane view directly.
                     </p>
                   </div>
                 </div>
-                <button
-                  onClick={() => {
-                    onClose();
-                    onLaunchWordSimulator();
-                  }}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg shadow-xs transition shrink-0 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>Open Simulator</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onLaunchLiveTaskpane && (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        onLaunchLiveTaskpane();
+                      }}
+                      className="px-3 py-2 bg-white hover:bg-blue-50 border border-blue-300 text-blue-700 text-xs font-bold rounded-lg transition cursor-pointer"
+                    >
+                      Open Live Taskpane
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      onClose();
+                      onLaunchWordSimulator();
+                    }}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>Open Simulator</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -339,40 +357,14 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
           {/* TAB 2: MICROSOFT EXCEL */}
           {activeTab === 'excel' && (
             <div className="space-y-6">
-              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-3">
-                <FileSpreadsheet className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3">
+                <FileSpreadsheet className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 <div>
-                  <h4 className="text-xs font-bold text-emerald-950">Spreadsheet Cross-Verification &amp; Calculation Audit</h4>
-                  <p className="text-[11px] text-emerald-800 mt-1 leading-relaxed">
-                    The DocuVerify manifest also registers with Microsoft Excel. When opened in Excel, the taskpane scans active worksheets for sum discrepancies, duplicate line items, currency format inconsistencies ($ vs USD), and broken formula references.
+                  <h4 className="text-xs font-bold text-amber-950">Excel Workbook Support (Word First)</h4>
+                  <p className="text-[11px] text-amber-900 mt-1 leading-relaxed">
+                    The active Office Add-in manifest targets <strong>Microsoft Word</strong> (<code className="font-mono">WordApi 1.1+</code>) for full OOXML table extraction, margin commenting, and batch fixes. For spreadsheet data, you can export or import <code className="font-mono">.csv</code> schedules directly in the main DocuVerify Studio.
                   </p>
                 </div>
-              </div>
-
-              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-3">
-                <div>
-                  <h4 className="text-xs font-bold text-slate-800">Shared Office Manifest (Word + Excel)</h4>
-                  <p className="text-[11px] text-slate-500 text-[11px] mt-0.5">
-                    The same manifest XML works across both Word and Excel hosts via Office.js
-                  </p>
-                </div>
-                <button
-                  onClick={handleDownloadWordManifest}
-                  className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow-xs transition"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download Excel Manifest</span>
-                </button>
-              </div>
-
-              <div className="border border-slate-200 rounded-xl p-4 space-y-2 bg-white">
-                <h5 className="text-xs font-bold text-slate-800">Excel Sideloading Steps:</h5>
-                <ol className="text-xs text-slate-600 space-y-2 list-decimal list-inside pl-1">
-                  <li>Open Microsoft Excel (Web or Desktop).</li>
-                  <li>Go to <strong className="text-slate-800">Insert &gt; Add-ins &gt; Upload My Add-in</strong>.</li>
-                  <li>Upload the downloaded <code className="bg-slate-100 px-1 py-0.5 rounded text-emerald-700 font-mono text-[11px]">DocuVerify_Word_Manifest.xml</code>.</li>
-                  <li>The DocuVerify QA ribbon icon appears in Excel's Home/Review tab.</li>
-                </ol>
               </div>
             </div>
           )}

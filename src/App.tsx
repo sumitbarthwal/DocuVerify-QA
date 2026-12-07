@@ -744,6 +744,9 @@ export default function App() {
         onExitTaskpaneMode={() => setIsTaskpaneMode(false)}
         initialContent={content}
         initialFilename={filename}
+        initialRuleConfig={ruleConfig}
+        onUpdateRuleConfig={setRuleConfig}
+        onAddCustomIgnoredTerm={handleAddCustomDictionaryTerm}
       />
     );
   }
@@ -978,6 +981,7 @@ export default function App() {
         isOpen={addinModalOpen}
         onClose={() => setAddinModalOpen(false)}
         onLaunchWordSimulator={() => setWordSimulatorOpen(true)}
+        onLaunchLiveTaskpane={() => setIsTaskpaneMode(true)}
       />
 
       {/* Interactive Microsoft Word Environment Simulator */}
@@ -986,13 +990,14 @@ export default function App() {
         onClose={() => setWordSimulatorOpen(false)}
         documentContent={content}
         filename={filename}
-        issues={activeFilteredIssues}
+        issues={activeFilteredIssues.filter((i) => !i.ignored)}
         stats={stats}
         onApplyFix={(issueId) => {
           const target = activeFilteredIssues.find(i => i.id === issueId);
           if (target) handleApplyIssue(target);
         }}
         onApplyAllFixes={handleApplyAllVerified}
+        onIgnoreTerm={handleAddCustomDictionaryTerm}
         onOpenAddinModal={() => {
           setWordSimulatorOpen(false);
           setAddinModalOpen(true);

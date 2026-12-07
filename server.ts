@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import { generateOfficeManifestXml } from './src/services/officeAddinService';
 
 const PORT = 3000;
 
@@ -122,110 +123,29 @@ async function startServer() {
 
   // -------------------------------------------------------------
   // NATIVE EDITOR ADD-IN & MANIFEST ENDPOINTS
-  // Microsoft Word / Excel Office.js, Adobe Acrobat & Google Docs
+  // Microsoft Word Office.js, Adobe Acrobat & Google Docs
   // -------------------------------------------------------------
-  const getManifestXml = (hostUrl: string) => `<?xml version="1.0" encoding="UTF-8"?>
-<OfficeApp 
-  xmlns="http://schemas.microsoft.com/office/appforoffice/1.1" 
-  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" 
-  xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0" 
-  xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides" 
-  xsi:type="TaskPaneApp">
-  <Id>e4d891c1-8ebb-465d-b3a6-66c7655f755f</Id>
-  <Version>1.0.0.0</Version>
-  <ProviderName>DocuVerify QA Systems</ProviderName>
-  <DefaultLocale>en-US</DefaultLocale>
-  <DisplayName DefaultValue="DocuVerify QA Assistant" />
-  <Description DefaultValue="Professional document auditing, continuous data integrity, and compliance proofing directly inside Microsoft Word and Excel." />
-  <IconUrl DefaultValue="${hostUrl}/favicon.ico" />
-  <HighResolutionIconUrl DefaultValue="${hostUrl}/favicon.ico" />
-  <SupportUrl DefaultValue="${hostUrl}" />
-  <AppDomains>
-    <AppDomain>${hostUrl}</AppDomain>
-  </AppDomains>
-  <Hosts>
-    <Host Name="Document" />
-    <Host Name="Workbook" />
-  </Hosts>
-  <DefaultSettings>
-    <SourceLocation DefaultValue="${hostUrl}/?mode=taskpane" />
-  </DefaultSettings>
-  <Permissions>ReadWriteDocument</Permissions>
-  <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
-    <Hosts>
-      <Host xsi:type="Document">
-        <DesktopFormFactor>
-          <ExtensionPoint xsi:type="PrimaryCommandSurface">
-            <CustomTab id="DocuVerifyTab">
-              <Group id="DocuVerifyGroup">
-                <Label resid="GroupLabel" />
-                <Icon>
-                  <bt:Image size="16" resid="Icon16" />
-                  <bt:Image size="32" resid="Icon32" />
-                  <bt:Image size="80" resid="Icon80" />
-                </Icon>
-                <Control xsi:type="Button" id="ShowTaskpaneButton">
-                  <Label resid="ButtonLabel" />
-                  <Supertip>
-                    <Title resid="ButtonTitle" />
-                    <Description resid="ButtonDesc" />
-                  </Supertip>
-                  <Icon>
-                    <bt:Image size="16" resid="Icon16" />
-                    <bt:Image size="32" resid="Icon32" />
-                    <bt:Image size="80" resid="Icon80" />
-                  </Icon>
-                  <Action xsi:type="ShowTaskpane">
-                    <TaskpaneId>DocuVerifyTaskpane</TaskpaneId>
-                    <SourceLocation resid="TaskpaneUrl" />
-                  </Action>
-                </Control>
-              </Group>
-              <Label resid="TabLabel" />
-            </CustomTab>
-          </ExtensionPoint>
-        </DesktopFormFactor>
-      </Host>
-    </Hosts>
-    <Resources>
-      <bt:Images>
-        <bt:Image id="Icon16" DefaultValue="${hostUrl}/favicon.ico" />
-        <bt:Image id="Icon32" DefaultValue="${hostUrl}/favicon.ico" />
-        <bt:Image id="Icon80" DefaultValue="${hostUrl}/favicon.ico" />
-      </bt:Images>
-      <bt:Urls>
-        <bt:Url id="TaskpaneUrl" DefaultValue="${hostUrl}/?mode=taskpane" />
-      </bt:Urls>
-      <bt:ShortStrings>
-        <bt:String id="GroupLabel" DefaultValue="Quality Assurance" />
-        <bt:String id="TabLabel" DefaultValue="DocuVerify QA" />
-        <bt:String id="ButtonLabel" DefaultValue="DocuVerify Assistant" />
-        <bt:String id="ButtonTitle" DefaultValue="DocuVerify Document QA" />
-      </bt:ShortStrings>
-      <bt:LongStrings>
-        <bt:String id="ButtonDesc" DefaultValue="Inspect document for calculation continuity, repetitive data discrepancies, grammar, and typography with 1-click in-place fixing directly inside Word." />
-      </bt:LongStrings>
-    </Resources>
-  </VersionOverrides>
-</OfficeApp>`;
+  const resolveHostUrl = (req: express.Request) => {
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = req.get('host') || 'localhost:3000';
+    const isLocal = /^(localhost|127\.0\.0\.1)(:|$)/i.test(host);
+    const proto = !isLocal ? 'https' : rawProto;
+    return `${proto}://${host}`;
+  };
 
   // Direct Office Add-in manifest route
   app.get(['/manifest.xml', '/office-manifest.xml'], (req, res) => {
-    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-    const host = req.get('host');
-    const hostUrl = `${proto}://${host}`;
+    const hostUrl = resolveHostUrl(req);
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.send(getManifestXml(hostUrl));
+    res.send(generateOfficeManifestXml(hostUrl));
   });
 
   // Downloadable manifest file
   app.get('/api/addin/manifest.xml', (req, res) => {
-    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-    const host = req.get('host');
-    const hostUrl = `${proto}://${host}`;
+    const hostUrl = resolveHostUrl(req);
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="DocuVerify_Word_Manifest.xml"');
-    res.send(getManifestXml(hostUrl));
+    res.send(generateOfficeManifestXml(hostUrl));
   });
 
   // Downloadable Adobe Acrobat Pro Action Script

@@ -17,9 +17,276 @@ export interface OfficeHostInfo {
   hostType: 'Word' | 'Excel' | 'PowerPoint' | 'Outlook' | 'Unknown' | 'Browser';
   platform: string;
   isReady: boolean;
+  wordApiSupported?: boolean;
+}
+
+export interface WordDocumentSnapshot {
+  title: string;
+  text: string;
+  tableCount: number;
+  paragraphCount: number;
+  extractionMode: 'ooxml' | 'body-text';
+}
+
+export interface WordBatchFixResult {
+  appliedCount: number;
+  failedCount: number;
 }
 
 let cachedHostInfo: OfficeHostInfo | null = null;
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function extractParagraphTextFromXml(pXml: string): { text: string; headingLevel: number; isListItem: boolean } {
+  let headingLevel = 0;
+  const styleMatch = pXml.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/i);
+  if (styleMatch) {
+    const val = styleMatch[1].toLowerCase();
+    if (val === 'heading1' || val === 'heading 1' || val === 'title') headingLevel = 1;
+    else if (val === 'heading2' || val === 'heading 2' || val === 'subtitle') headingLevel = 2;
+    else if (val === 'heading3' || val === 'heading 3') headingLevel = 3;
+    else if (/^heading\s*([4-6])$/.test(val)) headingLevel = Number(val.match(/\d/)?.[0] || 3);
+  }
+
+  const isListItem = /<w:numPr\b/i.test(pXml);
+
+  // Preserve tabs, line breaks, and text runs in document order
+  const tokenRegex = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/>|<w:br\b[^>]*\/>|<w:cr\b[^>]*\/>/g;
+  let out = '';
+  let m: RegExpExecArray | null;
+  while ((m = tokenRegex.exec(pXml)) !== null) {
+    if (m[1] !== undefined) {
+      out += decodeXmlEntities(m[1]);
+    } else if (m[0].startsWith('<w:tab')) {
+      out += ' ';
+    } else {
+      out += '\n';
+    }
+  }
+
+  return {
+    text: out.replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim(),
+    headingLevel,
+    isListItem,
+  };
+}
+
+function extractTableMarkdownFromXml(tblXml: string): string {
+  const rows: string[][] = [];
+  const trRegex = /<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g;
+  let trMatch: RegExpExecArray | null;
+
+  while ((trMatch = trRegex.exec(tblXml)) !== null) {
+    const rowXml = trMatch[1];
+    const cells: string[] = [];
+    const tcRegex = /<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g;
+    let tcMatch: RegExpExecArray | null;
+
+    while ((tcMatch = tcRegex.exec(rowXml)) !== null) {
+      const cellXml = tcMatch[1];
+      const cellLines: string[] = [];
+      const pRegex = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/g;
+      let pMatch: RegExpExecArray | null;
+      while ((pMatch = pRegex.exec(cellXml)) !== null) {
+        const { text } = extractParagraphTextFromXml(pMatch[1]);
+        if (text) cellLines.push(text);
+      }
+      const cellText = cellLines.join(' ').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
+      cells.push(cellText);
+    }
+
+    if (cells.length > 0 && cells.some((c) => c.length > 0)) {
+      rows.push(cells);
+    }
+  }
+
+  if (rows.length === 0) return '';
+  const colCount = Math.max(...rows.map((r) => r.length));
+  if (colCount === 0) return '';
+
+  const normalizeRow = (r: string[]) => {
+    const padded = [...r];
+    while (padded.length < colCount) padded.push('');
+    return `| ${padded.join(' | ')} |`;
+  };
+
+  const lines: string[] = [
+    normalizeRow(rows[0]),
+    `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`,
+    ...rows.slice(1).map(normalizeRow),
+  ];
+  return lines.join('\n');
+}
+
+/**
+ * Extracts structured Markdown-compatible prose, headings, lists, and tables
+ * from Word OOXML (<w:body>) in exact reading order so math, timeline, citation,
+ * and continuity engines work cleanly on live Word documents.
+ */
+export function extractStructuredTextFromWordOoxml(ooxml: string): {
+  text: string;
+  tableCount: number;
+  paragraphCount: number;
+} {
+  const bodyMatch = ooxml.match(/<w:body\b[^>]*>([\s\S]*?)<\/w:body>/i);
+  const bodyXml = bodyMatch ? bodyMatch[1] : ooxml;
+
+  // Walk top-level <w:p> and <w:tbl> blocks in <w:body> without recursing into nested table paragraphs
+  const blocks: string[] = [];
+  let tableCount = 0;
+  let paragraphCount = 0;
+
+  let cursor = 0;
+  while (cursor < bodyXml.length) {
+    const nextP = bodyXml.indexOf('<w:p', cursor);
+    const nextTbl = bodyXml.indexOf('<w:tbl', cursor);
+
+    let nextIdx = -1;
+    let kind: 'p' | 'tbl' | null = null;
+
+    if (nextP !== -1 && (nextTbl === -1 || nextP < nextTbl)) {
+      // Ensure tag boundary (<w:p> or <w:p ...>) not <w:pPr> / <w:pgSz>
+      const ch = bodyXml[nextP + 4];
+      if (ch === '>' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        nextIdx = nextP;
+        kind = 'p';
+      } else {
+        cursor = nextP + 4;
+        continue;
+      }
+    } else if (nextTbl !== -1) {
+      const ch = bodyXml[nextTbl + 6];
+      if (ch === '>' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        nextIdx = nextTbl;
+        kind = 'tbl';
+      } else {
+        cursor = nextTbl + 6;
+        continue;
+      }
+    }
+
+    if (nextIdx === -1 || !kind) break;
+
+    if (kind === 'p') {
+      const endTag = bodyXml.indexOf('</w:p>', nextIdx);
+      const selfClose = bodyXml.indexOf('/>', nextIdx);
+      const firstGt = bodyXml.indexOf('>', nextIdx);
+      if (selfClose !== -1 && selfClose < firstGt + 1 && (endTag === -1 || selfClose < endTag)) {
+        cursor = selfClose + 2;
+        continue;
+      }
+      if (endTag === -1) break;
+      const pXml = bodyXml.slice(nextIdx, endTag + 6);
+      const { text, headingLevel, isListItem } = extractParagraphTextFromXml(pXml);
+      if (text) {
+        paragraphCount++;
+        if (headingLevel > 0 && !text.startsWith('#')) {
+          blocks.push(`${'#'.repeat(Math.min(3, headingLevel))} ${text}`);
+        } else if (isListItem && !/^([-*•]|\d+[.)])\s/.test(text)) {
+          blocks.push(`- ${text}`);
+        } else {
+          blocks.push(text);
+        }
+      }
+      cursor = endTag + 6;
+    } else {
+      // Balance nested <w:tbl> ... </w:tbl> tags safely
+      let depth = 1;
+      let scan = nextIdx + 6;
+      while (depth > 0 && scan < bodyXml.length) {
+        const open = bodyXml.indexOf('<w:tbl', scan);
+        const close = bodyXml.indexOf('</w:tbl>', scan);
+        if (close === -1) {
+          scan = bodyXml.length;
+          break;
+        }
+        if (open !== -1 && open < close) {
+          const ch = bodyXml[open + 6];
+          if (ch === '>' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+            depth++;
+          }
+          scan = open + 6;
+        } else {
+          depth--;
+          scan = close + 8;
+        }
+      }
+      const tblXml = bodyXml.slice(nextIdx, scan);
+      const mdTable = extractTableMarkdownFromXml(tblXml);
+      if (mdTable) {
+        tableCount++;
+        blocks.push(mdTable);
+      }
+      cursor = scan;
+    }
+  }
+
+  return {
+    text: blocks.join('\n\n'),
+    tableCount,
+    paragraphCount,
+  };
+}
+
+/**
+ * Builds safe Office.js Word.body.search() candidate strings respecting Word's 255-char limit.
+ * When `allowTableCellFallback` is true (highlighting / commenting), strips Markdown pipes and
+ * provides specific cell tokens so table findings still locate inside real Word tables.
+ */
+export function buildWordSearchCandidates(
+  rawText: string,
+  options: { allowTableCellFallback?: boolean } = {}
+): string[] {
+  const { allowTableCellFallback = false } = options;
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return [];
+
+  const candidates: string[] = [];
+  const pushCandidate = (str: string) => {
+    const clean = str.replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
+    if (!clean) return;
+    const bounded = clean.length > 240 ? clean.slice(0, 240).replace(/\s+\S*$/, '').trim() || clean.slice(0, 240) : clean;
+    if (bounded.length >= 2 && !candidates.includes(bounded)) {
+      candidates.push(bounded);
+    }
+  };
+
+  // Strip leading Markdown heading hashes if extracted from OOXML
+  const withoutHeadingHash = trimmed.replace(/^#{1,6}\s+/, '').replace(/^-\s+/, '');
+  if (trimmed.length <= 240 && !trimmed.includes('\n')) {
+    pushCandidate(trimmed);
+  }
+  pushCandidate(withoutHeadingHash);
+
+  // First non-empty line if multiline
+  const firstLine = withoutHeadingHash.split('\n').map((l) => l.trim()).find((l) => l.length >= 2);
+  if (firstLine) {
+    pushCandidate(firstLine.replace(/^#{1,6}\s+/, ''));
+  }
+
+  if (allowTableCellFallback && trimmed.includes('|')) {
+    const cells = trimmed
+      .split('|')
+      .map((c) => c.trim())
+      .filter((c) => c.length >= 2 && !/^-+$/.test(c));
+    // Prefer numeric/currency cell or longest descriptive cell so Word locates exact table cell
+    const numericCells = cells.filter((c) => /\d/.test(c));
+    for (const c of [...numericCells.reverse(), ...cells.sort((a, b) => b.length - a.length)]) {
+      pushCandidate(c);
+    }
+  }
+
+  return candidates;
+}
 
 /**
  * Dynamically loads the official Office.js SDK only when taskpane mode is explicitly active.
@@ -55,7 +322,6 @@ export async function detectOfficeHost(): Promise<OfficeHostInfo> {
     return { isOfficeHost: false, hostType: 'Browser', platform: 'WebBrowser', isReady: true };
   }
 
-  // Only attempt Office.js detection if explicitly requested or if Office is present
   const isTaskpaneUrl = window.location.search.includes('taskpane') || window.location.search.includes('addin');
   if (!isTaskpaneUrl && !(window as any).Office) {
     cachedHostInfo = {
@@ -83,10 +349,9 @@ export async function detectOfficeHost(): Promise<OfficeHostInfo> {
 
   try {
     const info = await new Promise<any>((resolve) => {
-      // Safe 800ms timeout
       const timer = setTimeout(() => {
         resolve({ host: null, platform: null });
-      }, 800);
+      }, 2000);
 
       try {
         Office.onReady((result: any) => {
@@ -107,11 +372,19 @@ export async function detectOfficeHost(): Promise<OfficeHostInfo> {
         hostType = 'Excel';
       }
 
+      let wordApiSupported = false;
+      try {
+        wordApiSupported = Boolean(Office.context?.requirements?.isSetSupported?.('WordApi', '1.1'));
+      } catch {
+        wordApiSupported = hostType === 'Word';
+      }
+
       cachedHostInfo = {
         isOfficeHost: hostType !== 'Unknown',
         hostType,
         platform: String(info.platform || 'OfficeClient'),
         isReady: true,
+        wordApiSupported,
       };
       return cachedHostInfo;
     }
@@ -129,32 +402,57 @@ export async function detectOfficeHost(): Promise<OfficeHostInfo> {
 }
 
 /**
- * Reads live text from active Microsoft Word document via Word.run
+ * Reads live structured content (headings, lists, tables, and body paragraphs)
+ * from the active Microsoft Word document via Word.run.
  */
-export async function readWordDocument(): Promise<{ title: string; text: string } | null> {
+export async function readWordDocument(): Promise<WordDocumentSnapshot | null> {
   if (typeof Word === 'undefined') return null;
 
   try {
     return await Word.run(async (context: any) => {
       const body = context.document.body;
+      const ooxmlResult = body.getOoxml();
       body.load(['text']);
-      await context.sync();
 
       let title = 'Active Word Document.docx';
+      const properties = context.document.properties;
       try {
-        const properties = context.document.properties;
         properties.load(['title']);
-        await context.sync();
-        if (properties.title && properties.title.trim().length > 0) {
-          title = properties.title.trim() + '.docx';
-        }
       } catch {
-        // Properties might not be supported in older hosts
+        // Ignore on unsupported hosts
       }
 
+      await context.sync();
+
+      try {
+        if (properties?.title && properties.title.trim().length > 0) {
+          const cleanTitle = properties.title.trim();
+          title = cleanTitle.toLowerCase().endsWith('.docx') ? cleanTitle : `${cleanTitle}.docx`;
+        }
+      } catch {
+        // Properties not loaded
+      }
+
+      if (ooxmlResult?.value) {
+        const extracted = extractStructuredTextFromWordOoxml(ooxmlResult.value);
+        if (extracted.text.trim().length > 0) {
+          return {
+            title,
+            text: extracted.text,
+            tableCount: extracted.tableCount,
+            paragraphCount: extracted.paragraphCount,
+            extractionMode: 'ooxml',
+          };
+        }
+      }
+
+      const fallbackText = (body.text || '').replace(/\r/g, '\n');
       return {
         title,
-        text: body.text || '',
+        text: fallbackText,
+        tableCount: 0,
+        paragraphCount: fallbackText.split(/\n+/).filter(Boolean).length,
+        extractionMode: 'body-text',
       };
     });
   } catch (err) {
@@ -163,29 +461,66 @@ export async function readWordDocument(): Promise<{ title: string; text: string 
   }
 }
 
+async function findBestWordRange(
+  context: any,
+  targetText: string,
+  options: { matchCase?: boolean; allowTableCellFallback?: boolean } = {}
+): Promise<any | null> {
+  const { matchCase = false, allowTableCellFallback = false } = options;
+  const candidates = buildWordSearchCandidates(targetText, { allowTableCellFallback });
+
+  for (const query of candidates) {
+    try {
+      const exactResults = context.document.body.search(query, {
+        matchCase,
+        matchWholeWord: false,
+      });
+      exactResults.load(['items']);
+      await context.sync();
+
+      if (exactResults.items && exactResults.items.length > 0) {
+        return exactResults.items[0];
+      }
+
+      // Second pass with punctuation/whitespace tolerance for Word smart quotes / spacing
+      const relaxedResults = context.document.body.search(query, {
+        matchCase: false,
+        matchWholeWord: false,
+        ignorePunct: true,
+        ignoreSpace: true,
+      });
+      relaxedResults.load(['items']);
+      await context.sync();
+
+      if (relaxedResults.items && relaxedResults.items.length > 0) {
+        return relaxedResults.items[0];
+      }
+    } catch {
+      // Try next shorter candidate
+    }
+  }
+
+  return null;
+}
+
 /**
- * Highlights a specific text string directly inside the open Microsoft Word document
+ * Highlights a specific text string or table entry directly inside the open Microsoft Word document
  */
-export async function highlightInNativeWord(targetText: string, colorHex = '#FEF08A'): Promise<boolean> {
+export async function highlightInNativeWord(targetText: string, colorName = 'Yellow'): Promise<boolean> {
   if (typeof Word === 'undefined' || !targetText) return false;
 
   try {
     return await Word.run(async (context: any) => {
-      const searchResults = context.document.body.search(targetText, {
+      const range = await findBestWordRange(context, targetText, {
         matchCase: false,
-        matchWholeWord: false,
+        allowTableCellFallback: true,
       });
-      searchResults.load(['items']);
-      await context.sync();
+      if (!range) return false;
 
-      if (searchResults.items && searchResults.items.length > 0) {
-        const range = searchResults.items[0];
-        range.select();
-        range.font.highlightColor = colorHex;
-        await context.sync();
-        return true;
-      }
-      return false;
+      range.select();
+      range.font.highlightColor = colorName;
+      await context.sync();
+      return true;
     });
   } catch (err) {
     console.warn('[DocuVerify Word.run] Highlight notice:', err);
@@ -201,21 +536,21 @@ export async function fixInNativeWord(originalText: string, replacementText: str
 
   try {
     return await Word.run(async (context: any) => {
-      const searchResults = context.document.body.search(originalText, {
+      const range = await findBestWordRange(context, originalText, {
         matchCase: true,
-        matchWholeWord: false,
+        allowTableCellFallback: false,
       });
-      searchResults.load(['items']);
-      await context.sync();
+      if (!range) return false;
 
-      if (searchResults.items && searchResults.items.length > 0) {
-        const range = searchResults.items[0];
-        range.insertText(replacementText, 'Replace');
-        range.select();
-        await context.sync();
-        return true;
+      const inserted = range.insertText(replacementText, 'Replace');
+      try {
+        inserted.font.highlightColor = null;
+        inserted.select();
+      } catch {
+        // Ignore highlight reset errors on restricted ranges
       }
-      return false;
+      await context.sync();
+      return true;
     });
   } catch (err) {
     console.error('[DocuVerify Word.run] Failed to fix text in Word:', err);
@@ -224,27 +559,71 @@ export async function fixInNativeWord(originalText: string, replacementText: str
 }
 
 /**
- * Inserts a native Microsoft Word comment attached to the flagged phrase
+ * Applies multiple verified text replacements in a single atomic Word.run transaction
+ */
+export async function fixBatchInNativeWord(
+  fixes: Array<{ originalText: string; replacementText: string }>
+): Promise<WordBatchFixResult> {
+  if (typeof Word === 'undefined' || fixes.length === 0) {
+    return { appliedCount: 0, failedCount: fixes.length };
+  }
+
+  try {
+    return await Word.run(async (context: any) => {
+      let appliedCount = 0;
+      let failedCount = 0;
+
+      for (const fix of fixes) {
+        if (!fix.originalText || !fix.replacementText) {
+          failedCount++;
+          continue;
+        }
+        const range = await findBestWordRange(context, fix.originalText, {
+          matchCase: true,
+          allowTableCellFallback: false,
+        });
+        if (range) {
+          const inserted = range.insertText(fix.replacementText, 'Replace');
+          try {
+            inserted.font.highlightColor = null;
+          } catch {
+            // Ignore highlight clear failures
+          }
+          appliedCount++;
+        } else {
+          failedCount++;
+        }
+      }
+
+      if (appliedCount > 0) {
+        await context.sync();
+      }
+      return { appliedCount, failedCount };
+    });
+  } catch (err) {
+    console.error('[DocuVerify Word.run] Batch fix failed:', err);
+    return { appliedCount: 0, failedCount: fixes.length };
+  }
+}
+
+/**
+ * Inserts a native Microsoft Word review comment attached to the flagged phrase or table item
  */
 export async function addCommentInNativeWord(originalText: string, commentBody: string): Promise<boolean> {
   if (typeof Word === 'undefined' || !originalText) return false;
 
   try {
     return await Word.run(async (context: any) => {
-      const searchResults = context.document.body.search(originalText, {
+      const range = await findBestWordRange(context, originalText, {
         matchCase: false,
-        matchWholeWord: false,
+        allowTableCellFallback: true,
       });
-      searchResults.load(['items']);
-      await context.sync();
+      if (!range) return false;
 
-      if (searchResults.items && searchResults.items.length > 0) {
-        const range = searchResults.items[0];
-        range.insertComment(`[DocuVerify QA]: ${commentBody}`);
-        await context.sync();
-        return true;
-      }
-      return false;
+      range.select();
+      range.insertComment(`[DocuVerify QA]: ${commentBody}`);
+      await context.sync();
+      return true;
     });
   } catch (err) {
     console.warn('[DocuVerify Word.run] Comment notice:', err);
@@ -253,12 +632,23 @@ export async function addCommentInNativeWord(originalText: string, commentBody: 
 }
 
 /**
- * Generates the official Microsoft Office Add-in manifest XML.
- * Fully compatible with Microsoft Word Desktop (Windows/Mac) and Word Online (Office 365).
+ * Normalizes a base URL to HTTPS for non-local Microsoft Office Add-in hosts.
+ */
+export function normalizeOfficeAddinBaseUrl(baseUrl: string): string {
+  let cleanUrl = (baseUrl || '').trim().replace(/\/+$/, '');
+  if (!cleanUrl) return 'https://localhost:3000';
+  if (/^http:\/\//i.test(cleanUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(cleanUrl)) {
+    cleanUrl = cleanUrl.replace(/^http:\/\//i, 'https://');
+  }
+  return cleanUrl;
+}
+
+/**
+ * Generates the official Microsoft Word Office Add-in manifest XML.
+ * Validated for Word Desktop (Windows/Mac), Word for the Web, and Microsoft 365 Admin Center.
  */
 export function generateOfficeManifestXml(baseUrl: string): string {
-  // Ensure clean HTTPS base URL without trailing slash
-  const cleanUrl = baseUrl.replace(/\/+$/, '');
+  const cleanUrl = normalizeOfficeAddinBaseUrl(baseUrl);
   const hostDomain = cleanUrl.replace(/^https?:\/\//i, '').split('/')[0];
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -271,40 +661,50 @@ export function generateOfficeManifestXml(baseUrl: string): string {
 
   <!-- Unique Add-in ID -->
   <Id>e4d891c1-8ebb-465d-b3a6-66c7655f755f</Id>
-  <Version>1.0.0.0</Version>
+  <Version>2.0.0.0</Version>
   <ProviderName>DocuVerify QA Systems</ProviderName>
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="DocuVerify QA Assistant" />
-  <Description DefaultValue="Professional document auditing, continuous data integrity, and compliance proofing directly inside Microsoft Word and Excel." />
+  <Description DefaultValue="Audit Microsoft Word documents for table math, continuity, timeline causality, citations, grammar, and terminology with 1-click fixes and margin comments." />
   
-  <IconUrl DefaultValue="${cleanUrl}/favicon.ico" />
-  <HighResolutionIconUrl DefaultValue="${cleanUrl}/favicon.ico" />
+  <IconUrl DefaultValue="${cleanUrl}/addin-icon-32.png" />
+  <HighResolutionIconUrl DefaultValue="${cleanUrl}/addin-icon-64.png" />
   <SupportUrl DefaultValue="${cleanUrl}" />
 
   <AppDomains>
-    <AppDomain>${cleanUrl}</AppDomain>
     <AppDomain>https://${hostDomain}</AppDomain>
   </AppDomains>
 
-  <!-- Supported Native Office Hosts -->
+  <!-- Microsoft Word Host -->
   <Hosts>
     <Host Name="Document" />
-    <Host Name="Workbook" />
   </Hosts>
 
-  <!-- Default Settings for Legacy Office -->
+  <Requirements>
+    <Sets DefaultMinVersion="1.1">
+      <Set Name="WordApi" MinVersion="1.1" />
+    </Sets>
+  </Requirements>
+
+  <!-- Default Settings -->
   <DefaultSettings>
     <SourceLocation DefaultValue="${cleanUrl}/?mode=taskpane" />
   </DefaultSettings>
 
-  <!-- Read and Write Permissions to allow in-place highlight and 1-click fixing -->
+  <!-- Read and Write Permissions for in-place highlights, comments, and fixes -->
   <Permissions>ReadWriteDocument</Permissions>
 
-  <!-- Ribbon & Taskpane Version Overrides (Modern Office 365 & Office 2019/2021) -->
+  <!-- Ribbon & Taskpane Version Overrides (Word 365, Word Desktop Windows/Mac, Word on the Web) -->
   <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
     <Hosts>
       <Host xsi:type="Document">
         <DesktopFormFactor>
+          <GetStarted>
+            <Title resid="GetStarted.Title" />
+            <Description resid="GetStarted.Description" />
+            <LearnMoreUrl resid="GetStarted.LearnMoreUrl" />
+          </GetStarted>
+
           <ExtensionPoint xsi:type="PrimaryCommandSurface">
             <CustomTab id="DocuVerifyTab">
               <Group id="DocuVerifyGroup">
@@ -342,21 +742,24 @@ export function generateOfficeManifestXml(baseUrl: string): string {
 
     <Resources>
       <bt:Images>
-        <bt:Image id="Icon16" DefaultValue="${cleanUrl}/favicon.ico" />
-        <bt:Image id="Icon32" DefaultValue="${cleanUrl}/favicon.ico" />
-        <bt:Image id="Icon80" DefaultValue="${cleanUrl}/favicon.ico" />
+        <bt:Image id="Icon16" DefaultValue="${cleanUrl}/addin-icon-16.png" />
+        <bt:Image id="Icon32" DefaultValue="${cleanUrl}/addin-icon-32.png" />
+        <bt:Image id="Icon80" DefaultValue="${cleanUrl}/addin-icon-80.png" />
       </bt:Images>
       <bt:Urls>
+        <bt:Url id="GetStarted.LearnMoreUrl" DefaultValue="${cleanUrl}" />
         <bt:Url id="TaskpaneUrl" DefaultValue="${cleanUrl}/?mode=taskpane" />
       </bt:Urls>
       <bt:ShortStrings>
+        <bt:String id="GetStarted.Title" DefaultValue="DocuVerify QA is ready in Microsoft Word" />
         <bt:String id="GroupLabel" DefaultValue="Quality Assurance" />
         <bt:String id="TabLabel" DefaultValue="DocuVerify QA" />
-        <bt:String id="ButtonLabel" DefaultValue="DocuVerify Assistant" />
+        <bt:String id="ButtonLabel" DefaultValue="Open QA Taskpane" />
         <bt:String id="ButtonTitle" DefaultValue="DocuVerify Document QA" />
       </bt:ShortStrings>
       <bt:LongStrings>
-        <bt:String id="ButtonDesc" DefaultValue="Inspect document for calculation continuity, repetitive data discrepancies, grammar, and typography with 1-click in-place fixing directly inside Word." />
+        <bt:String id="GetStarted.Description" DefaultValue="Open the DocuVerify QA taskpane to audit Word tables, figures, timelines, citations, grammar, and terminology with 1-click fixes." />
+        <bt:String id="ButtonDesc" DefaultValue="Inspect active Word document for table math, calculation continuity, timeline causality, citations, grammar, and typography with 1-click in-place fixing and comments." />
       </bt:LongStrings>
     </Resources>
   </VersionOverrides>
