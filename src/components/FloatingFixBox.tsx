@@ -27,6 +27,7 @@ export interface FloatingFixBoxProps {
   onApplyFix: (issue: QAIssue) => void;
   onApplyManualFix: (issue: QAIssue, replacement: string) => void;
   onIgnoreIssue?: (issueId: string) => void;
+  onAddCustomDictionaryTerm?: (term: string) => void;
   onClose: () => void;
   onJumpToEditor?: (issue: QAIssue) => void;
 }
@@ -37,6 +38,7 @@ export const FloatingFixBox: React.FC<FloatingFixBoxProps> = ({
   onApplyFix,
   onApplyManualFix,
   onIgnoreIssue,
+  onAddCustomDictionaryTerm,
   onClose,
   onJumpToEditor,
 }) => {
@@ -417,6 +419,20 @@ export const FloatingFixBox: React.FC<FloatingFixBoxProps> = ({
               </button>
             )}
 
+            {onAddCustomDictionaryTerm && issue.originalText && issue.originalText.trim().length >= 2 && issue.originalText.trim().length <= 40 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onAddCustomDictionaryTerm(issue.originalText.trim());
+                  onClose();
+                }}
+                className="px-2 py-1.5 text-slate-400 hover:text-blue-300 hover:bg-slate-800 rounded-md transition flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                title={`Add "${issue.originalText.trim()}" to Custom Dictionary`}
+              >
+                <span>Ignore Always</span>
+              </button>
+            )}
+
             {onJumpToEditor && (
               <button
                 type="button"
@@ -424,7 +440,7 @@ export const FloatingFixBox: React.FC<FloatingFixBoxProps> = ({
                   onJumpToEditor(issue);
                   onClose();
                 }}
-                className="hidden sm:flex px-2 py-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-md transition items-center gap-1 cursor-pointer"
+                className="hidden sm:flex px-2 py-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-md transition items-center gap-1 cursor-pointer whitespace-nowrap"
                 title="Open cursor in text editor"
               >
                 <ExternalLink className="w-3 h-3" />
@@ -437,7 +453,7 @@ export const FloatingFixBox: React.FC<FloatingFixBoxProps> = ({
             <button
               type="button"
               onClick={() => onApplyFix(issue)}
-              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold transition flex items-center gap-1.5 shadow-sm ml-auto cursor-pointer"
+              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold transition flex items-center gap-1.5 shadow-sm ml-auto cursor-pointer whitespace-nowrap"
             >
               <Check className="w-3.5 h-3.5" />
               <span>Apply Fix</span>

@@ -1180,7 +1180,7 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
                       onClick={onTriggerAiScan}
                       disabled={isAiScanning}
                       className="px-3 py-1 bg-[#185abd] hover:bg-[#104a7b] text-white rounded font-bold text-xs flex items-center gap-1.5 transition shadow-xs disabled:opacity-50"
-                      title="Run Gemini 3.8 Flash AI Extended Deep Audit"
+                      title="Run Gemini 4 Flash AI Extended Deep Audit"
                     >
                       <Sparkles className="w-3.5 h-3.5 text-blue-200" />
                       <span>{isAiScanning ? 'Scanning...' : 'AI Deep Scan'}</span>

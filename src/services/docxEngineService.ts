@@ -481,6 +481,106 @@ export async function createStandardDocxPackage(
   });
 }
 
+function unescapeXml(str: string): string {
+  return str
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function patchParagraphSplitRuns(
+  xmlContent: string,
+  oldText: string,
+  newText: string
+): { xml: string; changed: boolean } {
+  let changed = false;
+
+  const updatedXml = xmlContent.replace(/<w:p(?:\s+[^>]*)?>[\s\S]*?<\/w:p>/g, (paraXml) => {
+    const tNodes: Array<{
+      fullStart: number;
+      fullEnd: number;
+      plainStart: number;
+      plainEnd: number;
+      decoded: string;
+    }> = [];
+
+    const tRegex = /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g;
+    let tMatch: RegExpExecArray | null;
+    let joined = '';
+    while ((tMatch = tRegex.exec(paraXml)) !== null) {
+      const decoded = unescapeXml(tMatch[1]);
+      tNodes.push({
+        fullStart: tMatch.index,
+        fullEnd: tMatch.index + tMatch[0].length,
+        plainStart: joined.length,
+        plainEnd: joined.length + decoded.length,
+        decoded,
+      });
+      joined += decoded;
+    }
+
+    if (tNodes.length === 0 || !joined.includes(oldText)) {
+      return paraXml;
+    }
+
+    // Apply all non-overlapping occurrences from right to left so plain offsets stay valid
+    const occurrences: number[] = [];
+    let searchPos = 0;
+    while (searchPos <= joined.length - oldText.length) {
+      const found = joined.indexOf(oldText, searchPos);
+      if (found === -1) break;
+      occurrences.push(found);
+      searchPos = found + oldText.length;
+    }
+    if (occurrences.length === 0) return paraXml;
+
+    // Clone mutable decoded fragments per <w:t> node
+    const nodeTexts = tNodes.map((n) => n.decoded);
+
+    for (let k = occurrences.length - 1; k >= 0; k--) {
+      const matchStart = occurrences[k];
+      const matchEnd = matchStart + oldText.length;
+
+      let firstIdx = -1;
+      for (let i = 0; i < tNodes.length; i++) {
+        const n = tNodes[i];
+        if (n.plainEnd <= matchStart || n.plainStart >= matchEnd) continue;
+
+        if (firstIdx === -1) {
+          firstIdx = i;
+          const prefix = nodeTexts[i].slice(0, Math.max(0, matchStart - n.plainStart));
+          const suffix =
+            n.plainEnd > matchEnd
+              ? nodeTexts[i].slice(matchEnd - n.plainStart)
+              : '';
+          nodeTexts[i] = `${prefix}${newText}${suffix}`;
+        } else {
+          const keepFrom = Math.max(0, matchEnd - n.plainStart);
+          nodeTexts[i] = keepFrom < nodeTexts[i].length ? nodeTexts[i].slice(keepFrom) : '';
+        }
+      }
+    }
+
+    // Rebuild paragraph XML from right to left using updated <w:t> contents
+    let rebuiltPara = paraXml;
+    for (let i = tNodes.length - 1; i >= 0; i--) {
+      if (nodeTexts[i] === tNodes[i].decoded) continue;
+      const replacementTag = `<w:t xml:space="preserve">${escapeXml(nodeTexts[i])}</w:t>`;
+      rebuiltPara =
+        rebuiltPara.slice(0, tNodes[i].fullStart) +
+        replacementTag +
+        rebuiltPara.slice(tNodes[i].fullEnd);
+      changed = true;
+    }
+
+    return rebuiltPara;
+  });
+
+  return { xml: updatedXml, changed };
+}
+
 /**
  * Patches text inside an existing DOCX arrayBuffer across document.xml, headers,
  * footers, and footnotes while retaining 100% of styles, formatting, embedded media,
@@ -514,27 +614,32 @@ export async function patchDocxArrayBuffer(
       for (const { oldText, newText } of replacements) {
         if (!oldText || oldText === newText) continue;
 
-        // 1. Direct match
-        if (xmlContent.includes(oldText)) {
-          xmlContent = xmlContent.split(oldText).join(escapeXml(newText));
-          fileModified = true;
-          continue;
-        }
-
-        // 2. XML escaped match
         const escapedOld = escapeXml(oldText);
         const escapedNew = escapeXml(newText);
+
+        // 1. Direct XML-escaped match inside single <w:t> / XML
         if (xmlContent.includes(escapedOld)) {
           xmlContent = xmlContent.split(escapedOld).join(escapedNew);
           fileModified = true;
           continue;
         }
 
-        // 3. Match within text runs: replace across spaces
+        // 2. Paragraph-level split-run matching (handles words split across <w:r><w:t> runs by Word)
+        const splitRunResult = patchParagraphSplitRuns(xmlContent, oldText, newText);
+        if (splitRunResult.changed) {
+          xmlContent = splitRunResult.xml;
+          fileModified = true;
+          continue;
+        }
+
+        // 3. Whitespace-flexible match within single <w:t> tags (never crossing XML tag boundaries)
         try {
-          const regex = new RegExp(oldText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'g');
+          const escapedRegexStr = escapedOld
+            .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            .replace(/\s+/g, '\\s+');
+          const regex = new RegExp(`(>[^<]*?)${escapedRegexStr}([^<]*?<\\/w:t>)`, 'g');
           if (regex.test(xmlContent)) {
-            xmlContent = xmlContent.replace(regex, escapedNew);
+            xmlContent = xmlContent.replace(regex, `$1${escapedNew}$2`);
             fileModified = true;
           }
         } catch {

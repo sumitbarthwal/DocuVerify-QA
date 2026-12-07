@@ -1,5 +1,6 @@
 import { QAIssue } from '../types';
 import { getLineNumber } from './grammarRules';
+import { maskNonProse, parseFlexibleNumber, formatCurrencyAmount } from './textSanitizer';
 
 export interface ExtractedTableItem {
   metricName: string;
@@ -44,20 +45,11 @@ function normalizeKey(text: string): string {
 }
 
 /**
- * Parses numeric and monetary values with unit multipliers
+ * Parses numeric and monetary values with unit multipliers (including INR/Rs/lakhs/crores)
  */
 function parseNumber(str: string): number | null {
-  const clean = str.replace(/[$,€£¥\s]/g, '');
-  let multiplier = 1;
-  if (/m(illion)?\b/i.test(str)) multiplier = 1_000_000;
-  else if (/b(illion)?\b/i.test(str)) multiplier = 1_000_000_000;
-  else if (/k\b/i.test(str)) multiplier = 1_000;
-
-  const m = clean.match(/(\d+(?:,\d{3})*(?:\.\d+)?)/);
-  if (!m) return null;
-  const val = parseFloat(m[1].replace(/,/g, ''));
-  if (isNaN(val)) return null;
-  return val * multiplier;
+  const parsed = parseFlexibleNumber(str);
+  return parsed ? parsed.value : null;
 }
 
 /**
@@ -180,8 +172,8 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
       const bLine = blockLines[j];
       const trimmedBLine = bLine.trim();
 
-      // Look for bullet items or key-value rows like: "- Gross Loss Assessed: $140,000" or "Salvage Value: $12,500"
-      const kvMatch = trimmedBLine.match(/^(?:[-*•]\s*)?([^:\n\r]+?)\s*:\s*([$€£¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|M|B|k|million|billion|thousand|USD|EUR)?)\b/i);
+      // Look for bullet items or key-value rows like: "- Gross Loss Assessed: $140,000" or "Salvage Value: ₹12,500"
+      const kvMatch = trimmedBLine.match(/^(?:[-*•]\s*)?([^:\n\r]+?)\s*:\s*((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?\s*(?:%|M|B|k|million|billion|thousand|lakhs?|lacs?|crores?|USD|EUR|GBP|INR)?)\b/i);
       if (kvMatch) {
         const rawLabel = kvMatch[1].trim();
         const rawVal = kvMatch[2].trim();
@@ -238,7 +230,8 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
  * 2. Schedule Arithmetic Verification (validates Net Assessed = Gross - Deductions, or Column Sums)
  * 3. Text Block Claims vs Tabular Backing
  */
-export function performDeepTableTextCrossScan(text: string): QAIssue[] {
+export function performDeepTableTextCrossScan(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -263,13 +256,11 @@ export function performDeepTableTextCrossScan(text: string): QAIssue[] {
     if (tableItem.normalizedKey.length < 3) continue;
 
     // Build regex to find mentions of this concept in narrative text blocks
-    // Escape regex special chars in the key
     const escapedKey = tableItem.normalizedKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-    
-    // Pattern: metric concept followed near or after by a number/currency:
-    // e.g. "salvage value was agreed ... at $16,000" or "depreciation amounted to $15,000"
+    const escapedMetric = tableItem.metricName.replace(/[^a-zA-Z0-9\s]/g, '').trim();
+
     const narrativeMentionRegex = new RegExp(
-      `\\b(?:${escapedKey}|${tableItem.metricName.replace(/[^a-zA-Z0-9\s]/g, '').trim()})\\b[^\n\r$€£¥\\d]{0,65}?(?:[:=–-]|was|is|at|of|less|totaling|stands at|amounted to)?\\s*([$€£¥]?\\s*\\d+(?:,\\d{3})*(?:\\.\\d+)?\\s*(?:M|B|k|million|billion|thousand|USD|EUR)?)`,
+      `\\b(?:${escapedKey}${escapedMetric ? `|${escapedMetric}` : ''})\\b[^\n\r$€£¥₹\\d]{0,65}?(?:[:=–-]|was|is|at|of|less|totaling|stands at|amounted to)?\\s*((?:[$€£¥₹]|Rs\\.?|INR|USD|EUR|GBP)?\\s*\\d+(?:,\\d{2,3})*(?:\\.\\d+)?\\s*(?:M|B|k|million|billion|thousand|lakhs?|lacs?|crores?|USD|EUR|GBP|INR)?)`,
       'gi'
     );
 
@@ -277,11 +268,20 @@ export function performDeepTableTextCrossScan(text: string): QAIssue[] {
     while ((match = narrativeMentionRegex.exec(text)) !== null) {
       const matchOffset = match.index;
       const narrativeRawVal = match[1].trim();
+      const leadingWs = match[0].length - match[0].trimStart().length;
       const narrativeSnippet = match[0].trim();
-      const narrativeLine = getLineNumber(text, matchOffset);
+      const exactStartOffset = matchOffset + leadingWs;
+      const exactEndOffset = exactStartOffset + narrativeSnippet.length;
+      const narrativeLine = getLineNumber(text, exactStartOffset);
 
       // Skip if this mention is inside the table itself
-      if (isInsideTable(matchOffset)) {
+      if (isInsideTable(exactStartOffset)) {
+        continue;
+      }
+
+      // Skip if the captured number is actually preceded by an identifier label (PIN, Policy, Case ID, etc.)
+      const textBeforeNum = narrativeSnippet.slice(0, Math.max(0, narrativeSnippet.lastIndexOf(narrativeRawVal)));
+      if (/\b(?:pin|postal|zip|case\s*id|policy|claim|licen[sc]e|chassis|engine|reg(?:istration)?|phone|tel|account|a\/c)\s*(?:no\.?|number|code|#|:)*\s*$/i.test(textBeforeNum)) {
         continue;
       }
 
@@ -291,7 +291,7 @@ export function performDeepTableTextCrossScan(text: string): QAIssue[] {
       // Compare numeric values (tolerance for floating point)
       if (Math.abs(narrativeNum - tableItem.numericValue) > 0.01) {
         // Prevent duplicate issue for the exact same offset
-        if (issues.some(iss => Math.abs(iss.startOffset - matchOffset) < 10)) {
+        if (issues.some(iss => Math.abs(iss.startOffset - exactStartOffset) < 10)) {
           continue;
         }
 
@@ -306,8 +306,8 @@ export function performDeepTableTextCrossScan(text: string): QAIssue[] {
           description: `Deep Scan detected a discrepancy for "${tableItem.metricName}": Tabular schedule defines "${tableItem.rawValue}" on line ${tableItem.lineNumber}, but narrative remarks cite "${narrativeRawVal}" on line ${narrativeLine} (Variance: ${varianceFormatted}). Tabular schedules and narrative notes must strictly reconcile.`,
           originalText: narrativeSnippet,
           suggestedText: narrativeSnippet.replace(narrativeRawVal, tableItem.rawValue),
-          startOffset: matchOffset,
-          endOffset: matchOffset + match[0].length,
+          startOffset: exactStartOffset,
+          endOffset: exactEndOffset,
           lineNumber: narrativeLine,
           ruleId: 'deep-scan-table-text-divergence',
           autoApplicable: true,
@@ -335,14 +335,22 @@ export function performDeepTableTextCrossScan(text: string): QAIssue[] {
 
         if (Math.abs(expectedNet - actualNet) > 0.05) {
           const diff = Math.abs(expectedNet - actualNet);
+          const parsedNet = parseFlexibleNumber(netItem.rawValue);
+          const parsedGross = parseFlexibleNumber(grossItem.rawValue);
+          const formattedNet = formatCurrencyAmount(expectedNet, {
+            currencySymbol: parsedNet?.currencySymbol || parsedGross?.currencySymbol,
+            currencyCode: parsedNet?.currencyCode || parsedGross?.currencyCode,
+            isIndianFormat: parsedNet?.isIndianFormat || parsedGross?.isIndianFormat,
+            decimals: netItem.rawValue.includes('.') ? 2 : 0,
+          });
           issues.push({
             id: `deep-scan-table-math-${idCounter++}`,
             category: 'data-continuity',
             severity: 'critical',
             title: `[Deep Scan] Schedule Arithmetic Variance in ${table.title}`,
-            description: `Table computation arithmetic mismatch: Gross (${grossItem.rawValue}) minus deductions (${deductionItems.map(d => `${d.metricName}: ${d.rawValue}`).join(', ')}) computes to ${expectedNet.toLocaleString()}, but Net Assessed is entered as ${netItem.rawValue} (Variance of ${diff.toLocaleString()}).`,
-            originalText: netItem.rawSnippet,
-            suggestedText: netItem.rawSnippet.replace(netItem.rawValue, `$${expectedNet.toLocaleString()}`),
+            description: `Table computation arithmetic mismatch: Gross (${grossItem.rawValue}) minus deductions (${deductionItems.map(d => `${d.metricName}: ${d.rawValue}`).join(', ')}) computes to ${formattedNet}, but Net Assessed is entered as ${netItem.rawValue} (Variance of ${diff.toLocaleString()}).`,
+            originalText: netItem.rawValue,
+            suggestedText: formattedNet,
             startOffset: netItem.startOffset,
             endOffset: netItem.endOffset,
             lineNumber: netItem.lineNumber,

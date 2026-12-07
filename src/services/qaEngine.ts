@@ -28,7 +28,15 @@ export const DEFAULT_RULE_CONFIG: RuleConfig = {
   currencyConsistency: true,
   unitConsistency: true,
   deepScan: false,
+  checkTableMath: true,
+  checkTimelineCausality: true,
+  checkCitationIntegrity: true,
+  customIgnoredTerms: [],
 };
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RULE_CONFIG): {
   issues: QAIssue[];
@@ -82,7 +90,13 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
   let extractedMetrics: ExtractedMetric[] = [];
   if (config.checkDataContinuity && (config.checkRepetitiveData || config.checkStaleCopyPaste)) {
     const repResult = checkRepetitiveAndUnchangedData(text, config);
-    allIssues.push(...repResult.issues);
+    const filteredRepIssues = repResult.issues.filter(iss => {
+      if (!config.checkRepetitiveData && iss.ruleId === 'conflicting-repeated-metric') return false;
+      if (!config.checkStaleCopyPaste && iss.ruleId === 'stale-copy-paste-data') return false;
+      if (!config.checkPlaceholders && iss.category === 'placeholder') return false;
+      return true;
+    });
+    allIssues.push(...filteredRepIssues);
     extractedMetrics = repResult.extractedMetrics;
     continuityStats.repeatedMetricsChecked += repResult.stats.repeatedMetricsChecked;
     continuityStats.conflictingMetricsFound += repResult.stats.conflictingMetricsFound;
@@ -91,28 +105,23 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
   }
 
   // 4. Surveying & Loss Assessment Domain Logic:
-  // - Workflow sequence: Loss <= Intimation <= Survey <= Re-inspection <= Assessment Sharing <= Consent
-  // - Identifier consistency: Stale/conflicting Policy No, Claim No, Reg No
-  // - Assessment Table vs Notes: Salvage, Depreciation, Excess, Net Liability
-  // - Material particulars: Unlinked Insured company names, location divergence, unlinked annexures
-  // - Photo plates & exhibits: Caption Reg No mismatch, date pre-dating loss, missing plate sequence
   if (config.checkDataContinuity) {
-    const surveyingDateIssues = checkSurveyingDateSequence(text);
-    const identifierIssues = checkSurveyingIdentifiers(text);
-    const tableVsNotesIssues = checkAssessmentTableVsNotes(text);
+    const surveyingDateIssues = (config.checkTimelineCausality ?? true) ? checkSurveyingDateSequence(text) : [];
+    const identifierIssues = config.strictNumberValidation ? checkSurveyingIdentifiers(text) : [];
+    const tableVsNotesIssues = (config.checkTableMath ?? true) ? checkAssessmentTableVsNotes(text) : [];
     const unlinkedPartIssues = checkUnlinkedMaterialParticulars(text);
-    const photoPlateIssues = checkPhotoPlateAndExhibitCorrelation(text);
-    
+    const photoPlateIssues = (config.checkCitationIntegrity ?? true) ? checkPhotoPlateAndExhibitCorrelation(text) : [];
+
     allIssues.push(
-      ...surveyingDateIssues, 
-      ...identifierIssues, 
+      ...surveyingDateIssues,
+      ...identifierIssues,
       ...tableVsNotesIssues,
       ...unlinkedPartIssues,
       ...photoPlateIssues
     );
     continuityStats.inconsistenciesDetected += (
-      surveyingDateIssues.length + 
-      identifierIssues.length + 
+      surveyingDateIssues.length +
+      identifierIssues.length +
       tableVsNotesIssues.length +
       unlinkedPartIssues.length +
       photoPlateIssues.length
@@ -128,26 +137,29 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
 
   // 6. Uniformity & Placeholders
   if (config.checkUniformity || config.checkPlaceholders) {
-    const uniformityIssues = checkUniformityAndPlaceholders(text);
+    const uniformityIssues = checkUniformityAndPlaceholders(text, {
+      currencyConsistency: config.currencyConsistency,
+      unitConsistency: config.unitConsistency,
+    });
     const filtered = uniformityIssues.filter(iss => {
       if (!config.checkPlaceholders && iss.category === 'placeholder') return false;
       if (!config.checkUniformity && iss.category === 'uniformity') return false;
+      if (!config.strictNumberValidation && iss.ruleId === 'continuous-identifier-comma') return false;
       return true;
     });
     allIssues.push(...filtered);
   }
 
-  // 7. Advanced Document Intelligence Engines:
-  // - Mathematical Table Column & Row Sums
-  // - Dual Representation Verification (Digits vs Words)
-  // - Chronological & Causality Timeline Analysis
-  // - Broken Cross-Reference & Citation Resolution Tracker
-  // - Professional Register & Confusable Homophone Precision
-  const mathTableResult = verifyTableCalculations(text);
-  const dualExprResult = verifyDualNumberAndWordExpressions(text);
-  const timelineResult = analyzeDocumentTimeline(text);
-  const citationResult = auditDocumentCitations(text);
-  const profRegisterIssues = checkProfessionalRegister(text);
+  // 7. Advanced Document Intelligence Engines (gated cleanly by RuleConfig):
+  const runTableMath = config.checkDataContinuity && (config.checkTableMath ?? true);
+  const runTimeline = config.checkDataContinuity && (config.checkTimelineCausality ?? true);
+  const runCitations = config.checkDataContinuity && (config.checkCitationIntegrity ?? true);
+
+  const mathTableResult = runTableMath ? verifyTableCalculations(text) : { issues: [], tableAudits: [] };
+  const dualExprResult = runTableMath ? verifyDualNumberAndWordExpressions(text) : { issues: [], dualPairs: [] };
+  const timelineResult = runTimeline ? analyzeDocumentTimeline(text) : { issues: [], events: [] };
+  const citationResult = runCitations ? auditDocumentCitations(text) : { issues: [], citationItems: [] };
+  const profRegisterIssues = config.checkGrammar ? checkProfessionalRegister(text) : [];
 
   allIssues.push(
     ...mathTableResult.issues,
@@ -165,8 +177,30 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
     profRegisterIssues.length
   );
 
-  // Deduplicate overlapping issues (keep the most specific / severe)
-  const sortedIssues = allIssues.sort((a, b) => {
+  // 8. Custom Dictionary / Ignored Terms Filtering
+  const customTerms = (config.customIgnoredTerms || [])
+    .map(t => t.trim())
+    .filter(t => t.length >= 2);
+  const customTermSet = new Set(customTerms.map(t => t.toLowerCase()));
+  const customTermRegexes = customTerms.map(t => new RegExp(`\\b${escapeRegExp(t)}\\b`, 'i'));
+
+  const filteredByDictionary = customTerms.length > 0
+    ? allIssues.filter(issue => {
+        const origTrimmed = issue.originalText.trim();
+        if (!origTrimmed) return true;
+        if (customTermSet.has(origTrimmed.toLowerCase())) return false;
+        if (
+          (issue.category === 'grammar' || issue.category === 'typography' || issue.ruleId === 'unlinked-material-particular') &&
+          customTermRegexes.some(rx => rx.test(origTrimmed))
+        ) {
+          return false;
+        }
+        return true;
+      })
+    : allIssues;
+
+  // 9. Deduplicate overlapping issues (keep the most specific / severe)
+  const sortedIssues = filteredByDictionary.sort((a, b) => {
     if (a.startOffset !== b.startOffset) return a.startOffset - b.startOffset;
     const sevRank: Record<string, number> = { critical: 3, warning: 2, suggestion: 1 };
     return (sevRank[b.severity] || 0) - (sevRank[a.severity] || 0);
@@ -174,10 +208,29 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
 
   const dedupedIssues: QAIssue[] = [];
   for (const issue of sortedIssues) {
-    const existing = dedupedIssues.find(
-      d => (d.startOffset === issue.startOffset && d.endOffset === issue.endOffset) ||
-           (issue.startOffset >= d.startOffset && issue.endOffset <= d.endOffset && d.category === issue.category)
-    );
+    const existing = dedupedIssues.find(d => {
+      if (d.startOffset === issue.startOffset && d.endOffset === issue.endOffset) {
+        return true;
+      }
+      const sameOrPairedDomain =
+        d.category === issue.category ||
+        ((d.category === 'grammar' || d.category === 'typography') &&
+          (issue.category === 'grammar' || issue.category === 'typography')) ||
+        d.ruleId === issue.ruleId;
+
+      if (sameOrPairedDomain && issue.startOffset >= d.startOffset && issue.endOffset <= d.endOffset) {
+        return true;
+      }
+      if (
+        d.ruleId === issue.ruleId &&
+        d.endOffset > d.startOffset &&
+        issue.endOffset > issue.startOffset &&
+        Math.max(d.startOffset, issue.startOffset) < Math.min(d.endOffset, issue.endOffset)
+      ) {
+        return true;
+      }
+      return false;
+    });
     if (!existing) {
       dedupedIssues.push(issue);
     }
@@ -390,7 +443,7 @@ export function applyCategoryFixes(
     const inCategory = category === 'grammar' 
       ? (i.category === 'grammar' || i.category === 'typography')
       : i.category === category;
-    return inCategory && !i.ignored && i.suggestedText && i.suggestedText !== i.originalText;
+    return inCategory && i.autoApplicable && !i.ignored && i.suggestedText !== undefined && i.suggestedText !== i.originalText;
   });
 
   // Sort descending by startOffset so string mutations do not perturb earlier offsets

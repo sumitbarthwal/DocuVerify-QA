@@ -1,5 +1,6 @@
 import { QAIssue, ExtractedMetric, MetricOccurrence, RuleConfig } from '../types';
 import { getLineNumber } from './grammarRules';
+import { maskNonProse, parseFlexibleNumber } from './textSanitizer';
 
 /**
  * Normalizes metric names for cross-document clustering
@@ -15,21 +16,12 @@ function normalizeMetricKey(name: string): string {
 }
 
 /**
- * Parses numeric values from financial/metric strings
- * (e.g., "$120M" -> 120000000, "99.98%" -> 99.98, "850,000" -> 850000)
+ * Parses numeric values from financial/metric strings accurately
+ * (e.g., "$120M" -> 120000000, "99.98%" -> 99.98, "120,000" -> 120000, "₹1.5 crores" -> 15000000)
  */
 function parseNumericValue(rawStr: string): number | null {
-  const clean = rawStr.replace(/[$,€£¥\s]/g, '');
-  let multiplier = 1;
-  if (/m(illion)?\b/i.test(rawStr)) multiplier = 1_000_000;
-  else if (/b(illion)?\b/i.test(rawStr)) multiplier = 1_000_000_000;
-  else if (/k(k)?\b/i.test(rawStr)) multiplier = 1_000;
-
-  const numMatch = clean.match(/(\d+(?:\.\d+)?)/);
-  if (!numMatch) return null;
-  const parsed = parseFloat(numMatch[1]);
-  if (isNaN(parsed)) return null;
-  return parsed * multiplier;
+  const parsed = parseFlexibleNumber(rawStr);
+  return parsed ? parsed.value : null;
 }
 
 /**
@@ -40,7 +32,7 @@ function parseNumericValue(rawStr: string): number | null {
  * 4. Unchanged template default values in data sets
  */
 export function checkRepetitiveAndUnchangedData(
-  text: string,
+  rawText: string,
   config?: Partial<RuleConfig>
 ): {
   issues: QAIssue[];
@@ -52,6 +44,7 @@ export function checkRepetitiveAndUnchangedData(
     unchangedDefaultsFound: number;
   };
 } {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -65,16 +58,17 @@ export function checkRepetitiveAndUnchangedData(
   // Group occurrences by metric name
   const metricMap = new Map<string, { displayName: string; occurrences: MetricOccurrence[] }>();
 
-  // Regex patterns to discover data metric pairs:
-  // Pattern A: "Metric Name: $Value" or "Metric Name was $Value" or "Metric Name reached $Value"
-  const metricPairRegex = /\b([A-Z][A-Za-z0-9/&–-]{1,20}(?:\s+[A-Za-z0-9/&–-]{1,20}){0,4})\s*(?::|was|were|reached|totaled|stood at|is|equal to|=|at)\s*([$€£¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|M|B|k|million|billion|thousand|USD|EUR|GBP|mmHg|days|hours|users|clients|bps)?\b)/gi;
+  // Regex patterns to discover data metric pairs (strictly single-line horizontal whitespace):
+  // Pattern A: "Metric Name: $Value" or "Metric Name was ₹1,50,000" or "Metric Name reached 12.5 lakhs"
+  const metricPairRegex = /\b([A-Z][A-Za-z0-9/&–-]{1,20}(?:[ \t]+[A-Za-z0-9/&–-]{1,20}){0,4})[ \t]*(?::|was|were|reached|totaled|stood at|is|equal to|=|at)[ \t]*((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?[ \t]*\d+(?:,\d{2,3})*(?:\.\d+)?(?:[ \t]*(?:%|M|B|k|million|billion|thousand|lakhs?|lacs?|crores?|USD|EUR|GBP|INR|mmHg|days|hours|users|clients|bps))?)\b/gi;
 
   let match: RegExpExecArray | null;
   while ((match = metricPairRegex.exec(text)) !== null) {
     const rawLabel = match[1].trim();
     const rawValue = match[2].trim();
-    const fullMatch = match[0];
-    const matchIndex = match.index;
+    const leadingWs = match[0].length - match[0].trimStart().length;
+    const fullMatch = match[0].trim();
+    const matchIndex = match.index + leadingWs;
 
     // Filter out common false-positive labels (like "Section 1", "Chapter 2", "In 2024", "During")
     if (/^(section|chapter|part|page|appendix|figure|table|note|step|version|item|year|in|on|at|during|from|between|after|before)$/i.test(rawLabel)) {
@@ -116,7 +110,7 @@ export function checkRepetitiveAndUnchangedData(
 
   // Pattern B: Markdown/ASCII Table Rows
   // e.g. | Operating Expenses | $4,250,000 | or - Cohort A: 120 participants
-  const tableRowRegex = /^[ \t]*(?:\||-|\*)[ \t]*([A-Za-z0-9/&–-]{1,20}(?:\s+[A-Za-z0-9/&–-]{1,20}){0,4})[ \t]*(?:\||:)[ \t]*([$€£¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|M|B|k|million|billion|USD|EUR|participants|patients)?)[ \t]*(?:\||\r?\n|$)/gim;
+  const tableRowRegex = /^[ \t]*(?:\||-|\*)[ \t]*([A-Za-z0-9/&–-]{1,20}(?:\s+[A-Za-z0-9/&–-]{1,20}){0,4})[ \t]*(?:\||:)[ \t]*((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?\s*(?:%|M|B|k|million|billion|lakhs?|lacs?|crores?|USD|EUR|GBP|INR|participants|patients)?)[ \t]*(?:\||\r?\n|$)/gim;
 
   while ((match = tableRowRegex.exec(text)) !== null) {
     const rawLabel = match[1].trim();
@@ -241,7 +235,7 @@ export function checkRepetitiveAndUnchangedData(
   // --- CHECK 2: MISTAKENLY UNCHANGED / STALE COPIED DATA SETS ---
   // Detects identical complex multi-digit numbers or exact tabular rows across consecutive periods (e.g. Q1, Q2, Q3)
   // or across distinct comparison categories (e.g. North America vs Europe vs APAC).
-  const periodPattern = /\b(Q[1-4]|202[0-9]|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?|Phase\s+[I|V|X]+|Cohort\s+[A-Z]|Region\s+[A-Z]|Tier\s+[0-9A-Z]+)\b[^\n\r$€£¥\d]{1,60}([$€£¥]?\s*\d{2,}(?:,\d{3})*(?:\.\d+)?\s*(?:M|B|k|%|USD|EUR)?)/gi;
+  const periodPattern = /\b(Q[1-4]|202[0-9]|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?|Phase\s+[I|V|X]+|Cohort\s+[A-Z]|Region\s+[A-Z]|Tier\s+[0-9A-Z]+)\b[^\n\r$€£¥₹\d]{1,60}((?:[$€£¥₹]|Rs\.?|INR)?\s*\d{2,}(?:,\d{2,3})*(?:\.\d+)?\s*(?:M|B|k|lakhs?|lacs?|crores?|%|USD|EUR|GBP|INR)?)/gi;
 
   const periodMatches: { period: string; fullSnippet: string; rawNumber: string; numericVal: number; offset: number; line: number }[] = [];
   while ((match = periodPattern.exec(text)) !== null) {
@@ -288,7 +282,7 @@ export function checkRepetitiveAndUnchangedData(
 
   // --- CHECK 3: UNCHANGED TEMPLATE DEFAULTS IN DATA SETS ---
   // Detects multiple repetitive entries left as default template values: e.g. 0.00%, $0.00, TBD, N/A, 100.0%, 000
-  const templateDefaultRegex = /^[ \t]*(?:\||-|\*)[ \t]*([A-Za-z0-9\s/&–-]{2,30}?)[ \t]*(?:\||:)[ \t]*([$€£¥]?\s*0(?:\.00?)?\s*%?|N\/A|TBD|XX\.X%|0\.0%|000|0|\$0\.00)[ \t]*(?:\||\r?\n|$)/gim;
+  const templateDefaultRegex = /^[ \t]*(?:\||-|\*)[ \t]*([A-Za-z0-9\s/&–-]{2,30}?)[ \t]*(?:\||:)[ \t]*((?:[$€£¥₹]|Rs\.?|INR)?\s*0(?:\.00?)?\s*%?|N\/A|TBD|XX\.X%|0\.0%|000|0|[$€£¥₹]0\.00)[ \t]*(?:\||\r?\n|$)/gim;
 
   const defaultEntries: { label: string; value: string; offset: number; line: number; full: string }[] = [];
   while ((match = templateDefaultRegex.exec(text)) !== null) {

@@ -1,4 +1,5 @@
 import { QAIssue } from '../types';
+import { maskNonProse } from './textSanitizer';
 
 interface SimpleReplacementRule {
   pattern: RegExp;
@@ -247,7 +248,8 @@ function preserveCase(original: string, replacement: string): string {
   return replacement;
 }
 
-export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
+export function detectGrammarAndPunctuationIssues(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -256,8 +258,8 @@ export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
   let match: RegExpExecArray | null;
   while ((match = doubleWordRegex.exec(text)) !== null) {
     const word = match[1];
-    // Ignore legitimate double words like "had had" in certain tenses if needed, but flag standard ones
-    if (word.toLowerCase() !== 'that') {
+    // Ignore legitimate double words like "that" or "had" in past perfect ("had had")
+    if (word.toLowerCase() !== 'that' && word.toLowerCase() !== 'had') {
       issues.push({
         id: `g-dup-${idCounter++}`,
         category: 'grammar',
@@ -324,9 +326,10 @@ export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
   }
 
   // 4. Punctuation spacing: Space before punctuation (`word , next`)
-  const spaceBeforePunctRegex = /(\w+)\s+([,;:?.!])/g;
+  const spaceBeforePunctRegex = /(\w+)\s+([,;:?!])/g;
   while ((match = spaceBeforePunctRegex.exec(text)) !== null) {
     const orig = match[0];
+    if (rawText.slice(match.index, match.index + orig.length) !== orig) continue;
     const fix = `${match[1]}${match[2]}`;
     issues.push({
       id: `p-spc-bef-${idCounter++}`,
@@ -344,8 +347,29 @@ export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
     });
   }
 
+  const spaceBeforePeriodRegex = /([a-zA-Z]{2,})[ \t]+(\.)(?![\w.])/g;
+  while ((match = spaceBeforePeriodRegex.exec(text)) !== null) {
+    const orig = match[0];
+    if (rawText.slice(match.index, match.index + orig.length) !== orig) continue;
+    const fix = `${match[1]}.`;
+    issues.push({
+      id: `p-spc-per-${idCounter++}`,
+      category: 'typography',
+      severity: 'warning',
+      title: 'Unnecessary Space Before Period',
+      description: 'Remove extraneous space before the period.',
+      originalText: orig,
+      suggestedText: fix,
+      startOffset: match.index,
+      endOffset: match.index + orig.length,
+      lineNumber: getLineNumber(text, match.index),
+      ruleId: 'space-before-punctuation',
+      autoApplicable: true,
+    });
+  }
+
   // 5. Missing space after comma/semicolon (`word,next` when not a number/url)
-  const missingSpaceAfterCommaRegex = /([a-zA-Z]),([a-zA-Z])/g;
+  const missingSpaceAfterCommaRegex = /([a-zA-Z]{2,}),([a-zA-Z]{2,})/g;
   while ((match = missingSpaceAfterCommaRegex.exec(text)) !== null) {
     const orig = match[0];
     const fix = `${match[1]}, ${match[2]}`;
@@ -365,9 +389,12 @@ export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
     });
   }
 
-  // 6. Double space within sentences (excluding indentation and table columns)
+  // 6. Double space within sentences (excluding indentation, table columns, and masked URL/code spaces)
   const doubleSpaceRegex = /([^\n\r ])  +([^\n\r ])/g;
   while ((match = doubleSpaceRegex.exec(text)) !== null) {
+    const orig = match[0];
+    if (rawText.slice(match.index, match.index + orig.length) !== orig) continue;
+
     // Skip if within a markdown table row (table alignment legitimately uses space padding)
     const lineStart = text.lastIndexOf('\n', match.index - 1) + 1;
     let lineEnd = text.indexOf('\n', match.index);
@@ -375,7 +402,6 @@ export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
     const currentLine = text.slice(lineStart, lineEnd);
     if (currentLine.includes('|')) continue;
 
-    const orig = match[0];
     const fix = `${match[1]} ${match[2]}`;
     issues.push({
       id: `p-dbl-spc-${idCounter++}`,
@@ -393,8 +419,8 @@ export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
     });
   }
 
-  // 7. Double punctuation (`..` or `,,` or `??`) except ellipsis `...`
-  const doublePunctRegex = /([a-zA-Z0-9])([,;])\2+/g;
+  // 7. Double punctuation (`,,`, `;;`, `??`, `!!`, and `..` except ellipsis `...`)
+  const doublePunctRegex = /([a-zA-Z0-9])([,;?!])\2+/g;
   while ((match = doublePunctRegex.exec(text)) !== null) {
     const orig = match[0];
     const fix = `${match[1]}${match[2]}`;
@@ -404,6 +430,26 @@ export function detectGrammarAndPunctuationIssues(text: string): QAIssue[] {
       severity: 'warning',
       title: 'Duplicate Punctuation',
       description: `Remove duplicate "${match[2]}" mark.`,
+      originalText: orig,
+      suggestedText: fix,
+      startOffset: match.index,
+      endOffset: match.index + orig.length,
+      lineNumber: getLineNumber(text, match.index),
+      ruleId: 'duplicate-punctuation',
+      autoApplicable: true,
+    });
+  }
+
+  const doublePeriodRegex = /([a-zA-Z0-9])\.\.(?!\.)/g;
+  while ((match = doublePeriodRegex.exec(text)) !== null) {
+    const orig = match[0];
+    const fix = `${match[1]}.`;
+    issues.push({
+      id: `p-dbl-per-${idCounter++}`,
+      category: 'typography',
+      severity: 'warning',
+      title: 'Double Period',
+      description: 'Replace unintended double period ".." with a single period (or "..." if ellipsis).',
       originalText: orig,
       suggestedText: fix,
       startOffset: match.index,

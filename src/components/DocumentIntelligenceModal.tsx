@@ -61,6 +61,53 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
     dualMismatches.length + 
     brokenCitations.length;
 
+  const findMathIssue = (item: TableCalculationAudit): QAIssue | undefined => {
+    return issues.find(
+      (i) =>
+        (i.ruleId === 'table-column-summation' ||
+          i.ruleId === 'assessment-table-notes-discrepancy' ||
+          i.ruleId === 'row-multiplication-integrity') &&
+        (i.lineNumber === item.lineNumber ||
+          (item.rawTotalCell && i.originalText.includes(item.rawTotalCell)))
+    );
+  };
+
+  const findTimelineIssue = (evt: TimelineEvent): QAIssue | undefined => {
+    return issues.find(
+      (i) =>
+        (i.ruleId === 'chronological-coverage-continuity' ||
+          i.ruleId === 'police-loss-causality' ||
+          i.ruleId === 'inspection-loss-causality' ||
+          i.ruleId === 'report-issuance-causality' ||
+          i.ruleId === 'surveying-date-sequence-inversion' ||
+          i.ruleId === 'calendar-date-validity') &&
+        (i.lineNumber === evt.lineNumber ||
+          (evt.rawDateStr && i.originalText.includes(evt.rawDateStr)))
+    );
+  };
+
+  const findDualIssue = (pair: DualExpressionPair): QAIssue | undefined => {
+    return issues.find(
+      (i) =>
+        i.ruleId === 'dual-number-words-consistency' &&
+        (i.lineNumber === pair.lineNumber || i.originalText === pair.rawText)
+    );
+  };
+
+  const findCitationIssue = (item: CitationAuditItem): QAIssue | undefined => {
+    const refLower = item.refIdentifier.toLowerCase();
+    return issues.find(
+      (i) =>
+        (i.ruleId === 'broken-cross-reference-table' ||
+          i.ruleId === 'unlinked-photo-plate-reference' ||
+          i.ruleId === 'sequential-table-numbering' ||
+          i.ruleId === 'unlinked-annexure-reference' ||
+          i.ruleId.startsWith('dc-ref-') ||
+          i.ruleId.startsWith('photo-')) &&
+        (i.lineNumber === item.citationLineNumber || i.originalText.toLowerCase().includes(refLower))
+    );
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-3 sm:p-6 overflow-y-auto animate-in fade-in duration-200">
       <div 
@@ -211,6 +258,7 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                   {tableAudits.map((item, idx) => {
                     const isErr = item.status === 'mismatch';
                     const curr = item.currencySymbol || '$';
+                    const matchedIssue = isErr ? findMathIssue(item) : undefined;
                     return (
                       <div 
                         key={idx}
@@ -220,48 +268,78 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                             : 'bg-white border-slate-200'
                         }`}
                       >
-                        <div className="flex items-start justify-between">
+                        <div className="flex items-start justify-between gap-3">
                           <div>
                             <div className="flex items-center gap-2">
                               <span className="font-bold text-slate-900 text-xs">{item.tableName}</span>
                               <span className="text-slate-400">&bull;</span>
                               <span className="text-slate-600 font-semibold">{item.columnName}</span>
-                              <span className="text-[10px] text-slate-400">Line {item.lineNumber}</span>
+                              <span className="text-[10px] text-slate-400 tabular-nums">Line {item.lineNumber}</span>
                             </div>
                             <div className="flex items-center gap-3 mt-2 text-xs">
                               <div>
                                 <span className="text-[10px] uppercase font-bold text-slate-400 block">Reported in Text</span>
-                                <span className="font-mono font-bold text-slate-800">{item.rawTotalCell}</span>
+                                <span className="font-mono tabular-nums font-bold text-slate-800">{item.rawTotalCell}</span>
                               </div>
                               <ArrowRight className="w-3.5 h-3.5 text-slate-400 mt-2" />
                               <div>
                                 <span className="text-[10px] uppercase font-bold text-slate-400 block">Calculated Sum</span>
-                                <span className={`font-mono font-bold ${isErr ? 'text-rose-700' : 'text-emerald-700'}`}>
+                                <span className={`font-mono tabular-nums font-bold ${isErr ? 'text-rose-700' : 'text-emerald-700'}`}>
                                   {item.suggestedTotalCell}
                                 </span>
                               </div>
                               {isErr && (
                                 <div className="pl-3 border-l border-rose-200">
                                   <span className="text-[10px] uppercase font-bold text-rose-500 block">Variance</span>
-                                  <span className="font-mono font-bold text-rose-700">
-                                    {curr}{(item.reportedSum - item.calculatedSum).toFixed(2)}
+                                  <span className="font-mono tabular-nums font-bold text-rose-700">
+                                    {curr}{(item.reportedSum - item.calculatedSum).toLocaleString(undefined, { maximumFractionDigits: 2 })}
                                   </span>
                                 </div>
                               )}
                             </div>
                           </div>
 
-                          <div>
+                          <div className="flex flex-col items-end gap-1.5 shrink-0">
                             {isErr ? (
-                              <span className="px-2.5 py-1 bg-rose-100 text-rose-800 rounded-md font-bold text-[10px] flex items-center gap-1">
+                              <span className="px-2.5 py-1 bg-rose-100 text-rose-800 rounded-md font-bold text-[10px] flex items-center gap-1 whitespace-nowrap">
                                 <AlertCircle className="w-3 h-3 text-rose-600" />
                                 <span>Math Mismatch</span>
                               </span>
                             ) : (
-                              <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 rounded-md font-bold text-[10px] flex items-center gap-1">
+                              <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 rounded-md font-bold text-[10px] flex items-center gap-1 whitespace-nowrap">
                                 <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                                 <span>Accurate Sum</span>
                               </span>
+                            )}
+                            {isErr && matchedIssue && (
+                              <div className="flex items-center gap-1.5">
+                                {onSelectIssue && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onSelectIssue(matchedIssue.id);
+                                      onClose();
+                                    }}
+                                    className="px-2 py-1 text-[10px] font-semibold bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 rounded flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                    <span>Locate</span>
+                                  </button>
+                                )}
+                                {onApplyFix && matchedIssue.autoApplicable && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onApplyFix(matchedIssue);
+                                      onClose();
+                                    }}
+                                    className="px-2 py-1 text-[10px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Check className="w-2.5 h-2.5" />
+                                    <span>Apply Fix</span>
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
                         </div>
@@ -308,6 +386,7 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                 <div className="relative pl-6 space-y-3 before:absolute before:left-2.5 before:top-3 before:bottom-3 before:w-0.5 before:bg-slate-200">
                   {timelineEvents.map((evt, idx) => {
                     const isAnomaly = Boolean(evt.anomaly);
+                    const matchedIssue = isAnomaly ? findTimelineIssue(evt) : undefined;
                     return (
                       <div key={idx} className="relative">
                         <div 
@@ -316,9 +395,24 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                           }`}
                         />
                         <div className={`p-3.5 rounded-xl border ${isAnomaly ? 'bg-rose-50/80 border-rose-200' : 'bg-white border-slate-200'}`}>
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-2">
                             <span className="font-bold text-slate-800 text-xs">{evt.label}</span>
-                            <span className="text-[10px] text-slate-400 font-mono">Line {evt.lineNumber}</span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] text-slate-400 font-mono tabular-nums">Line {evt.lineNumber}</span>
+                              {isAnomaly && matchedIssue && onSelectIssue && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectIssue(matchedIssue.id);
+                                    onClose();
+                                  }}
+                                  className="px-2 py-0.5 text-[10px] font-semibold bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 rounded flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                  <span>Locate</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                           <div className="flex items-center gap-2 mt-1">
                             <span className="font-mono font-semibold text-purple-900 text-xs bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
@@ -380,6 +474,7 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                 <div className="space-y-2.5">
                   {dualPairs.map((pair, idx) => {
                     const isErr = !pair.isMatch;
+                    const matchedIssue = isErr ? findDualIssue(pair) : undefined;
                     return (
                       <div 
                         key={idx}
@@ -387,7 +482,7 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                           isErr ? 'bg-rose-50/80 border-rose-200' : 'bg-white border-slate-200'
                         }`}
                       >
-                        <div className="flex items-start justify-between">
+                        <div className="flex items-start justify-between gap-3">
                           <div>
                             <span className="font-mono text-slate-800 text-xs font-semibold block">
                               {pair.rawText}
@@ -395,19 +490,19 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                             <div className="flex items-center gap-4 mt-2 text-xs">
                               <div>
                                 <span className="text-[10px] uppercase font-bold text-slate-400 block">Digits Value</span>
-                                <span className="font-mono font-bold text-slate-900">{pair.numericVal.toLocaleString()}</span>
+                                <span className="font-mono tabular-nums font-bold text-slate-900">{pair.numericVal.toLocaleString()}</span>
                               </div>
                               <span className="text-slate-300 font-bold">vs</span>
                               <div>
                                 <span className="text-[10px] uppercase font-bold text-slate-400 block">Written Words Value</span>
-                                <span className={`font-mono font-bold ${isErr ? 'text-rose-700' : 'text-emerald-700'}`}>
+                                <span className={`font-mono tabular-nums font-bold ${isErr ? 'text-rose-700' : 'text-emerald-700'}`}>
                                   {pair.wordsVal.toLocaleString()}
                                 </span>
                               </div>
                               {isErr && (
                                 <div className="pl-3 border-l border-rose-200">
                                   <span className="text-[10px] uppercase font-bold text-rose-500 block">Discrepancy</span>
-                                  <span className="font-mono font-bold text-rose-700">
+                                  <span className="font-mono tabular-nums font-bold text-rose-700">
                                     {Math.abs(pair.difference).toLocaleString()}
                                   </span>
                                 </div>
@@ -415,17 +510,30 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                             </div>
                           </div>
 
-                          <div>
+                          <div className="flex flex-col items-end gap-1.5 shrink-0">
                             {isErr ? (
-                              <span className="px-2.5 py-1 bg-rose-100 text-rose-800 rounded-md font-bold text-[10px] flex items-center gap-1">
+                              <span className="px-2.5 py-1 bg-rose-100 text-rose-800 rounded-md font-bold text-[10px] flex items-center gap-1 whitespace-nowrap">
                                 <AlertTriangle className="w-3 h-3 text-rose-600" />
                                 <span>Mismatch</span>
                               </span>
                             ) : (
-                              <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 rounded-md font-bold text-[10px] flex items-center gap-1">
+                              <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 rounded-md font-bold text-[10px] flex items-center gap-1 whitespace-nowrap">
                                 <Check className="w-3 h-3 text-emerald-600" />
                                 <span>Consistent</span>
                               </span>
+                            )}
+                            {isErr && matchedIssue && onSelectIssue && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectIssue(matchedIssue.id);
+                                  onClose();
+                                }}
+                                className="px-2 py-1 text-[10px] font-semibold bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 rounded flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              >
+                                <ExternalLink className="w-2.5 h-2.5" />
+                                <span>Locate</span>
+                              </button>
                             )}
                           </div>
                         </div>
@@ -472,10 +580,11 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                 <div className="space-y-2.5">
                   {citationItems.map((item, idx) => {
                     const isMissing = item.status === 'missing_definition';
+                    const matchedIssue = isMissing ? findCitationIssue(item) : undefined;
                     return (
                       <div 
                         key={idx}
-                        className={`p-3.5 rounded-xl border flex items-center justify-between ${
+                        className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 ${
                           isMissing ? 'bg-amber-50/80 border-amber-200' : 'bg-white border-slate-200'
                         }`}
                       >
@@ -489,21 +598,34 @@ export const DocumentIntelligenceModal: React.FC<DocumentIntelligenceModalProps>
                             <div className="flex items-center gap-2">
                               <span className="font-bold text-slate-800 text-xs">{item.refIdentifier}</span>
                               {item.citationLineNumber && (
-                                <span className="text-[10px] text-slate-400">Cited at line {item.citationLineNumber}</span>
+                                <span className="text-[10px] text-slate-400 tabular-nums">Cited at line {item.citationLineNumber}</span>
                               )}
                             </div>
                             <span className="text-[11px] text-slate-600 block mt-0.5">{item.summary}</span>
                           </div>
                         </div>
 
-                        <div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isMissing && matchedIssue && onSelectIssue && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectIssue(matchedIssue.id);
+                                onClose();
+                              }}
+                              className="px-2 py-1 text-[10px] font-semibold bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 rounded flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <ExternalLink className="w-2.5 h-2.5" />
+                              <span>Locate</span>
+                            </button>
+                          )}
                           {isMissing ? (
-                            <span className="px-2.5 py-1 bg-amber-100 text-amber-800 rounded-md font-bold text-[10px] flex items-center gap-1">
+                            <span className="px-2.5 py-1 bg-amber-100 text-amber-800 rounded-md font-bold text-[10px] flex items-center gap-1 whitespace-nowrap">
                               <AlertTriangle className="w-3 h-3 text-amber-600" />
                               <span>Missing in Body</span>
                             </span>
                           ) : (
-                            <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 rounded-md font-bold text-[10px] flex items-center gap-1">
+                            <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 rounded-md font-bold text-[10px] flex items-center gap-1 whitespace-nowrap">
                               <Check className="w-3 h-3 text-emerald-600" />
                               <span>Verified Target</span>
                             </span>

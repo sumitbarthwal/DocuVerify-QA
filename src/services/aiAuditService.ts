@@ -31,7 +31,7 @@ export async function checkAIServerStatus(): Promise<AIServiceStatus> {
       return { 
         online: false, 
         aiAvailable: false, 
-        model: 'gemini-3.8-flash', 
+        model: 'gemini-4-hydrogen', 
         message: 'Standalone client mode (Deterministic QA engine ready)' 
       };
     }
@@ -39,16 +39,16 @@ export async function checkAIServerStatus(): Promise<AIServiceStatus> {
     return {
       online: true,
       aiAvailable: Boolean(data.aiAvailable),
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
       message: data.aiAvailable 
-        ? 'Gemini 3.8 Flash Online Engine Ready' 
+        ? 'Gemini 4 Flash Online Engine Ready' 
         : 'Backend online, offline mode active (GEMINI_API_KEY optional)',
     };
   } catch (err: any) {
     return {
       online: false,
       aiAvailable: false,
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
       message: 'Running in standalone offline client mode',
     };
   }
@@ -83,6 +83,9 @@ export async function runAIExtendedAudit(
         currencyConsistency: true,
         unitConsistency: true,
         deepScan: true,
+        checkTableMath: true,
+        checkTimelineCausality: true,
+        checkCitationIntegrity: true,
       });
 
       return {
@@ -110,6 +113,9 @@ export async function runAIExtendedAudit(
       currencyConsistency: true,
       unitConsistency: true,
       deepScan: true,
+      checkTableMath: true,
+      checkTimelineCausality: true,
+      checkCitationIntegrity: true,
     });
 
     return {

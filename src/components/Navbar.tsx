@@ -183,7 +183,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   ? 'bg-indigo-100 text-indigo-800 border-indigo-300 animate-pulse'
                   : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 hover:border-indigo-300 hover:text-indigo-900'
               }`}
-              title={aiAvailable ? "Run online extended AI deep scan using Gemini 3.8 Flash" : "AI support is optional (GEMINI_API_KEY)"}
+              title={aiAvailable ? "Run online extended AI deep scan using Gemini 4 Flash" : "AI support is optional (GEMINI_API_KEY)"}
             >
               {isAiScanning ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />

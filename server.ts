@@ -1,6 +1,6 @@
 import express from 'express';
 import path from 'path';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 
 const PORT = 3000;
@@ -26,7 +26,7 @@ function getAIClient(): GoogleGenAI {
 }
 
 // Allowed non-paid fallback models from @google/genai guidelines in priority order
-const FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
+const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
 
 function isHighDemandOrTransientError(error: any): boolean {
   if (!error) return false;
@@ -334,7 +334,23 @@ Do not wrap in markdown quotes if possible, output pure JSON array.`;
         contents: prompt,
         config: {
           responseMimeType: 'application/json',
-          temperature: 0.2,
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                severity: { type: Type.STRING },
+                title: { type: Type.STRING },
+                description: { type: Type.STRING },
+                originalText: { type: Type.STRING },
+                suggestedText: { type: Type.STRING },
+                explanation: { type: Type.STRING },
+                autoApplicable: { type: Type.BOOLEAN },
+              },
+              required: ['category', 'severity', 'title', 'description', 'originalText', 'suggestedText'],
+            },
+          },
         },
       });
 
@@ -348,38 +364,56 @@ Do not wrap in markdown quotes if possible, output pure JSON array.`;
         parsedIssues = JSON.parse(cleaned);
       }
 
-      // Format and locate offsets in document content
-      const validatedIssues = (Array.isArray(parsedIssues) ? parsedIssues : []).map((item, idx) => {
-        const originalText = String(item.originalText || '').trim();
-        let startOffset = -1;
-        let endOffset = -1;
-        let lineNumber = 1;
+      const allowedCategories = new Set(['grammar', 'data-continuity', 'uniformity', 'placeholder', 'typography']);
+      const allowedSeverities = new Set(['critical', 'warning', 'suggestion']);
 
-        if (originalText && content.includes(originalText)) {
-          startOffset = content.indexOf(originalText);
-          endOffset = startOffset + originalText.length;
+      // Format and strictly ground offsets against document content
+      const validatedIssues = (Array.isArray(parsedIssues) ? parsedIssues : [])
+        .map((item, idx) => {
+          const originalText = String(item.originalText || '').trim();
+          if (!originalText) return null;
+
+          let matchedSlice = originalText;
+          let startOffset = content.indexOf(originalText);
+          if (startOffset === -1) {
+            // Case-insensitive fallback if model altered casing slightly
+            const lowerIdx = content.toLowerCase().indexOf(originalText.toLowerCase());
+            if (lowerIdx !== -1) {
+              startOffset = lowerIdx;
+              matchedSlice = content.slice(lowerIdx, lowerIdx + originalText.length);
+            }
+          }
+
+          if (startOffset === -1) {
+            return null; // Reject ungrounded AI hallucinations that do not exist in the document
+          }
+
+          const endOffset = startOffset + matchedSlice.length;
           const textBefore = content.slice(0, startOffset);
-          lineNumber = (textBefore.match(/\n/g) || []).length + 1;
-        }
+          const lineNumber = (textBefore.match(/\n/g) || []).length + 1;
+          const suggestedText = String(item.suggestedText ?? matchedSlice);
+          const category = allowedCategories.has(item.category) ? item.category : 'data-continuity';
+          const severity = allowedSeverities.has(item.severity) ? item.severity : 'warning';
 
-        return {
-          id: `ai-issue-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-          category: item.category || 'data-continuity',
-          severity: item.severity || 'warning',
-          title: item.title || 'AI Audit Finding',
-          description: item.description || '',
-          originalText: originalText,
-          suggestedText: String(item.suggestedText || originalText),
-          startOffset: startOffset,
-          endOffset: endOffset,
-          lineNumber: lineNumber,
-          ruleId: `ai-extended-${item.category || 'scan'}`,
-          autoApplicable: Boolean(item.autoApplicable ?? (startOffset >= 0 && item.suggestedText)),
-          explanation: item.explanation || 'Identified via Gemini Extended Audit scan',
-          isAiGenerated: true,
-          aiConfidence: 0.94,
-        };
-      });
+          return {
+            id: `ai-issue-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            category,
+            severity,
+            title: String(item.title || 'AI Audit Finding').slice(0, 80),
+            description: String(item.description || ''),
+            originalText: matchedSlice,
+            suggestedText,
+            startOffset,
+            endOffset,
+            lineNumber,
+            ruleId: `ai-extended-${category}`,
+            autoApplicable: Boolean(item.autoApplicable) && suggestedText !== matchedSlice,
+            explanation: String(item.explanation || 'Identified via Gemini Extended Audit scan'),
+            isAiGenerated: true,
+            aiConfidence: 0.94,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
 
       res.json({
         success: true,
@@ -440,7 +474,18 @@ Respond ONLY with a JSON array of 3 objects:
         contents: prompt,
         config: {
           responseMimeType: 'application/json',
-          temperature: 0.3,
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: { type: Type.STRING },
+                replacementText: { type: Type.STRING },
+                reason: { type: Type.STRING },
+              },
+              required: ['label', 'replacementText', 'reason'],
+            },
+          },
         },
       });
 
@@ -511,7 +556,17 @@ Produce an Executive Audit Brief in JSON with the following structure:
         contents: prompt,
         config: {
           responseMimeType: 'application/json',
-          temperature: 0.25,
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              executiveOverview: { type: Type.STRING },
+              keyFindings: { type: Type.ARRAY, items: { type: Type.STRING } },
+              riskFlags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              dataQualityScore: { type: Type.NUMBER },
+              recommendations: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ['executiveOverview', 'keyFindings', 'riskFlags', 'dataQualityScore', 'recommendations'],
+          },
         },
       });
 

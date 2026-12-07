@@ -82,8 +82,28 @@ export default function App() {
   const [history, setHistory] = useState<string[]>([SAMPLE_REPORTS[0].content]);
   const [historyIndex, setHistoryIndex] = useState<number>(0);
 
-  // Configuration
-  const [ruleConfig, setRuleConfig] = useState<RuleConfig>(DEFAULT_RULE_CONFIG);
+  // Configuration (persisted cleanly with custom dictionary)
+  const [ruleConfig, setRuleConfig] = useState<RuleConfig>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('docuverify_rule_config') : null;
+      if (saved) {
+        return { ...DEFAULT_RULE_CONFIG, ...JSON.parse(saved) };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_RULE_CONFIG;
+  });
+
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('docuverify_rule_config', JSON.stringify(ruleConfig));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [ruleConfig]);
 
   // Selected issue
   const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
@@ -180,7 +200,7 @@ export default function App() {
   const handleTriggerAiScan = async () => {
     if (isAiScanning) return;
     setIsAiScanning(true);
-    showToast('Initiating Gemini 3.8 Flash extended deep audit...');
+    showToast('Initiating Gemini 4 Flash extended deep audit...');
 
     try {
       const res = await runAIExtendedAudit(content, filename);
@@ -591,6 +611,21 @@ export default function App() {
     showToast('Alert dismissed');
   };
 
+  const handleAddCustomDictionaryTerm = (term: string) => {
+    const cleaned = term.trim();
+    if (cleaned.length < 2) return;
+    setRuleConfig((prev) => {
+      const existing = prev.customIgnoredTerms || [];
+      if (existing.some((t) => t.toLowerCase() === cleaned.toLowerCase())) return prev;
+      return {
+        ...prev,
+        customIgnoredTerms: [...existing, cleaned],
+      };
+    });
+    setSelectedIssueId(null);
+    showToast(`Added "${cleaned}" to Custom Dictionary`);
+  };
+
   // Filter issues taking ignored into account
   const activeFilteredIssues = useMemo(() => {
     return issues.map(iss => ({
@@ -779,6 +814,7 @@ export default function App() {
             onApplyFix={handleApplyIssue}
             onApplyManualFix={handleApplyManualFix}
             onIgnoreIssue={handleIgnoreIssue}
+            onAddCustomDictionaryTerm={handleAddCustomDictionaryTerm}
             onOpenExportPreview={() => setExportModalOpen(true)}
             filename={filename}
             onApplyAllVerified={handleApplyAllVerified}
@@ -816,6 +852,7 @@ export default function App() {
             onTriggerAiScan={handleTriggerAiScan}
             isAiScanning={isAiScanning}
             aiAvailable={aiStatus?.available ?? true}
+            onAddCustomDictionaryTerm={handleAddCustomDictionaryTerm}
           />
         </div>
       </main>
@@ -974,7 +1011,10 @@ export default function App() {
         onClose={() => setIntelligenceModalOpen(false)}
         stats={stats}
         issues={activeFilteredIssues}
-        onSelectIssue={(id) => setSelectedIssueId(id)}
+        onSelectIssue={(id) => {
+          setSelectedIssueId(id);
+          setActiveMobileTab('editor');
+        }}
         onApplyFix={handleApplyIssue}
       />
 

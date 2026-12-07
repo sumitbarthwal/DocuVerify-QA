@@ -167,7 +167,7 @@ ${aiBrief.recommendations?.map((rec, i) => `• ${rec}`).join('\n') || 'None'}`;
                 <div>
                   <h4 className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
                     <span>Executive AI Audit Brief</span>
-                    <span className="text-[10px] px-1.5 py-0.2 bg-indigo-100 text-indigo-800 rounded font-semibold">Gemini 3.8 Flash</span>
+                    <span className="text-[10px] px-1.5 py-0.2 bg-indigo-100 text-indigo-800 rounded font-semibold">Gemini 4 Flash</span>
                   </h4>
                   <p className="text-[11px] text-slate-500">
                     High-level syntheses for underwriters, surveyors, and lead partners

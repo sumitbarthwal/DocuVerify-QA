@@ -112,6 +112,10 @@ export interface RuleConfig {
   currencyConsistency: boolean;
   unitConsistency: boolean;
   deepScan?: boolean;
+  checkTableMath?: boolean;
+  checkTimelineCausality?: boolean;
+  checkCitationIntegrity?: boolean;
+  customIgnoredTerms?: string[];
 }
 
 export interface SampleReport {

@@ -1,7 +1,9 @@
 import { QAIssue, DataContinuityStats } from '../types';
 import { getLineNumber } from './grammarRules';
+import { maskNonProse, parseFlexibleNumber, formatCurrencyAmount } from './textSanitizer';
 
-export function checkDataContinuity(text: string): { issues: QAIssue[]; stats: DataContinuityStats } {
+export function checkDataContinuity(rawText: string): { issues: QAIssue[]; stats: DataContinuityStats } {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -56,86 +58,117 @@ export function checkDataContinuity(text: string): { issues: QAIssue[]; stats: D
     }
   }
 
-  // 2. Directional Contradiction (e.g. "increased from 100 to 80" or "decreased from 50 to 90")
-  const directionRegex = /\b(increased|rose|climbed|grown|jumped|decreased|dropped|fell|declined)\s+(?:by\s+[^,\n.]+?\s+)?from\s+([$€£¥]?\d+(?:\.\d+)?)\s*(?:M|B|k|%)?\s+to\s+([$€£¥]?\d+(?:\.\d+)?)\s*(?:M|B|k|%)?\b/gi;
+  // 2. Directional Contradiction (handles commas, ₹/$/€/£, and scale suffixes like $500K to $1.2M or 15 lakhs to 2 crores)
+  const directionRegex = /\b(increased|rose|climbed|grown|jumped|decreased|dropped|fell|declined)\s+(?:by\s+[^,\n.]+?\s+)?from\s+((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|million|billion|thousand|M|B|k|%))?)\s+to\s+((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|million|billion|thousand|M|B|k|%))?)\b/gi;
   let dirMatch: RegExpExecArray | null;
   while ((dirMatch = directionRegex.exec(text)) !== null) {
     const [fullMatch, verb, rawStart, rawEnd] = dirMatch;
-    const startVal = parseFloat(rawStart.replace(/[$€£¥]/g, ''));
-    const endVal = parseFloat(rawEnd.replace(/[$€£¥]/g, ''));
-    
+    const parsedStart = parseFlexibleNumber(rawStart);
+    const parsedEnd = parseFlexibleNumber(rawEnd);
+    if (!parsedStart || !parsedEnd) continue;
+
+    const startVal = parsedStart.value;
+    const endVal = parsedEnd.value;
+
     stats.numbersChecked += 2;
     const isUpVerb = ['increased', 'rose', 'climbed', 'grown', 'jumped'].includes(verb.toLowerCase());
     const isDownVerb = ['decreased', 'dropped', 'fell', 'declined'].includes(verb.toLowerCase());
 
-    if (!isNaN(startVal) && !isNaN(endVal)) {
-      if (isUpVerb && endVal < startVal) {
-        stats.inconsistenciesDetected++;
-        const fixedVerb = verb.toLowerCase() === 'rose' ? 'fell' : 'decreased';
-        const corrected = fullMatch.replace(new RegExp(`\\b${verb}\\b`, 'i'), fixedVerb);
-        issues.push({
-          id: `dc-dir-${idCounter++}`,
-          category: 'data-continuity',
-          severity: 'critical',
-          title: 'Directional Numerical Contradiction',
-          description: `Stated that values "${verb}" from ${rawStart} to ${rawEnd}, but ${rawEnd} is lower than ${rawStart}.`,
-          originalText: fullMatch,
-          suggestedText: corrected,
-          startOffset: dirMatch.index,
-          endOffset: dirMatch.index + fullMatch.length,
-          lineNumber: getLineNumber(text, dirMatch.index),
-          ruleId: 'directional-contradiction',
-          autoApplicable: true,
-          explanation: `A metric moving from ${rawStart} down to ${rawEnd} represents a decrease, not an increase.`,
-        });
-      } else if (isDownVerb && endVal > startVal) {
-        stats.inconsistenciesDetected++;
-        const fixedVerb = verb.toLowerCase() === 'fell' ? 'rose' : 'increased';
-        const corrected = fullMatch.replace(new RegExp(`\\b${verb}\\b`, 'i'), fixedVerb);
-        issues.push({
-          id: `dc-dir-${idCounter++}`,
-          category: 'data-continuity',
-          severity: 'critical',
-          title: 'Directional Numerical Contradiction',
-          description: `Stated that values "${verb}" from ${rawStart} to ${rawEnd}, but ${rawEnd} is higher than ${rawStart}.`,
-          originalText: fullMatch,
-          suggestedText: corrected,
-          startOffset: dirMatch.index,
-          endOffset: dirMatch.index + fullMatch.length,
-          lineNumber: getLineNumber(text, dirMatch.index),
-          ruleId: 'directional-contradiction',
-          autoApplicable: true,
-          explanation: `A metric moving from ${rawStart} up to ${rawEnd} represents an increase, not a decrease.`,
-        });
-      }
+    if (isUpVerb && endVal < startVal) {
+      stats.inconsistenciesDetected++;
+      const fixedVerb = verb.toLowerCase() === 'rose' ? 'fell' : 'decreased';
+      const corrected = fullMatch.replace(new RegExp(`\\b${verb}\\b`, 'i'), fixedVerb);
+      issues.push({
+        id: `dc-dir-${idCounter++}`,
+        category: 'data-continuity',
+        severity: 'critical',
+        title: 'Directional Numerical Contradiction',
+        description: `Stated that values "${verb}" from ${rawStart.trim()} to ${rawEnd.trim()}, but ${rawEnd.trim()} is lower than ${rawStart.trim()}.`,
+        originalText: fullMatch,
+        suggestedText: corrected,
+        startOffset: dirMatch.index,
+        endOffset: dirMatch.index + fullMatch.length,
+        lineNumber: getLineNumber(text, dirMatch.index),
+        ruleId: 'directional-contradiction',
+        autoApplicable: true,
+        explanation: `A metric moving from ${rawStart.trim()} down to ${rawEnd.trim()} represents a decrease, not an increase.`,
+      });
+    } else if (isDownVerb && endVal > startVal) {
+      stats.inconsistenciesDetected++;
+      const fixedVerb = verb.toLowerCase() === 'fell' ? 'rose' : 'increased';
+      const corrected = fullMatch.replace(new RegExp(`\\b${verb}\\b`, 'i'), fixedVerb);
+      issues.push({
+        id: `dc-dir-${idCounter++}`,
+        category: 'data-continuity',
+        severity: 'critical',
+        title: 'Directional Numerical Contradiction',
+        description: `Stated that values "${verb}" from ${rawStart.trim()} to ${rawEnd.trim()}, but ${rawEnd.trim()} is higher than ${rawStart.trim()}.`,
+        originalText: fullMatch,
+        suggestedText: corrected,
+        startOffset: dirMatch.index,
+        endOffset: dirMatch.index + fullMatch.length,
+        lineNumber: getLineNumber(text, dirMatch.index),
+        ruleId: 'directional-contradiction',
+        autoApplicable: true,
+        explanation: `A metric moving from ${rawStart.trim()} up to ${rawEnd.trim()} represents an increase, not a decrease.`,
+      });
     }
   }
 
   // 3. Stated Total vs Additive Components check
-  // e.g. "Total of $100M ($40M ... and $45M)"
-  const sumCheckRegex = /\b(?:total|sum|combined)\s+(?:of\s+)?([$€£¥]?\d+(?:\.\d+)?)\s*(M|B|k|%)?\s*\(([^)]+)\)/gi;
+  // e.g. "Total of $100M ($40M ... and $45M)" or "Total of ₹1,50,000 (₹60,000 and ₹50,000)"
+  const sumCheckRegex = /\b(?:total|sum|combined)\s+(?:of\s+)?((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|million|billion|thousand|M|B|k|%))?)\s*\(([^)]+)\)/gi;
   let sumMatch: RegExpExecArray | null;
   while ((sumMatch = sumCheckRegex.exec(text)) !== null) {
     const full = sumMatch[0];
-    const statedTotal = parseFloat(sumMatch[1].replace(/[$€£¥]/g, ''));
-    const parenthetical = sumMatch[3];
-    
-    // Find all numbers inside the parenthetical
-    const innerNumbers = [...parenthetical.matchAll(/[$€£¥]?(\d+(?:\.\d+)?)/g)].map(m => parseFloat(m[1]));
-    if (innerNumbers.length >= 2) {
-      stats.numbersChecked += innerNumbers.length + 1;
-      const componentSum = innerNumbers.reduce((a, b) => a + b, 0);
+    const rawTotalToken = sumMatch[1].trim();
+    const parsedTotal = parseFlexibleNumber(rawTotalToken);
+    if (!parsedTotal) continue;
+
+    const parenthetical = sumMatch[2];
+    const innerMatches = [...parenthetical.matchAll(/(?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|million|billion|thousand|M|B|k))?/gi)];
+    const innerParsed = innerMatches
+      .map(m => parseFlexibleNumber(m[0]))
+      .filter((p): p is NonNullable<typeof p> => p !== null);
+
+    if (innerParsed.length >= 2) {
+      const statedTotal = parsedTotal.value;
+      stats.numbersChecked += innerParsed.length + 1;
+      const componentSum = innerParsed.reduce((a, b) => a + b.value, 0);
       const diff = Math.abs(componentSum - statedTotal);
-      if (diff > 0.05 && diff / (statedTotal || 1) > 0.02) {
+      if (diff > 0.05 && diff / (Math.abs(statedTotal) || 1) > 0.01) {
         stats.inconsistenciesDetected++;
+        // Format componentSum matching original scale if multiplier > 1
+        let suggestedTotalStr: string;
+        if (parsedTotal.multiplier >= 1000) {
+          const scaled = componentSum / parsedTotal.multiplier;
+          const suffixMatch = rawTotalToken.match(/(lakhs?|lacs?|crores?|million|billion|thousand|M|B|k)$/i);
+          const prefix = parsedTotal.currencySymbol || (parsedTotal.currencyCode ? `${parsedTotal.currencyCode} ` : '');
+          suggestedTotalStr = `${prefix}${Number.isInteger(scaled) ? scaled : scaled.toFixed(2)}${suffixMatch ? (rawTotalToken.includes(' ') ? ' ' : '') + suffixMatch[1] : ''}`;
+        } else {
+          suggestedTotalStr = formatCurrencyAmount(componentSum, {
+            currencySymbol: parsedTotal.currencySymbol,
+            currencyCode: parsedTotal.currencyCode,
+            isIndianFormat: parsedTotal.isIndianFormat,
+            decimals: rawTotalToken.includes('.') ? 2 : 0,
+          });
+        }
+
+        const formattedDisplay = formatCurrencyAmount(componentSum, {
+          currencySymbol: parsedTotal.currencySymbol,
+          currencyCode: parsedTotal.currencyCode,
+          isIndianFormat: parsedTotal.isIndianFormat,
+          decimals: rawTotalToken.includes('.') ? 2 : 0,
+        });
+
         issues.push({
           id: `dc-sum-${idCounter++}`,
           category: 'data-continuity',
           severity: 'critical',
           title: 'Component Sum vs Stated Total Discrepancy',
-          description: `Stated total is ${statedTotal}, but the listed components (${innerNumbers.join(' + ')}) sum to ${componentSum.toFixed(1)} (variance of ${diff.toFixed(1)}).`,
+          description: `Stated total is ${rawTotalToken}, but the listed components sum to ${formattedDisplay} (variance of ${formatCurrencyAmount(diff, { currencySymbol: parsedTotal.currencySymbol, isIndianFormat: parsedTotal.isIndianFormat })}).`,
           originalText: full,
-          suggestedText: full.replace(new RegExp(`\\b${statedTotal}\\b`), componentSum.toString()),
+          suggestedText: full.replace(rawTotalToken, suggestedTotalStr),
           startOffset: sumMatch.index,
           endOffset: sumMatch.index + full.length,
           lineNumber: getLineNumber(text, sumMatch.index),
@@ -176,8 +209,7 @@ export function checkDataContinuity(text: string): { issues: QAIssue[]; stats: D
     }
   }
 
-  // 5. Cross-Reference Validation: "Table X", "Figure Y"
-  // Find all defined tables/figures
+  // 5. Cross-Reference Validation stats collection (actual missing-ref issues emitted cleanly by citationIntelligence & surveyingRules)
   const definedTableRegex = /\b(Table|Figure|Exhibit|Appendix)\s+(\d+|[A-Z])(?:\s*:|\s*[-–]|\s*\n)/gi;
   let defMatch: RegExpExecArray | null;
   const definedRefs = new Set<string>();
@@ -187,7 +219,6 @@ export function checkDataContinuity(text: string): { issues: QAIssue[]; stats: D
     stats.tablesDefined.push(`${defMatch[1]} ${defMatch[2]}`);
   }
 
-  // Find all cited references like "as seen in Table 2", "refer to Figure 3"
   const citedRefRegex = /\b(?:in|see|refer to|illustrated in|shown in|per)\s+(Table|Figure|Exhibit|Appendix)\s+(\d+|[A-Z])\b/gi;
   let citeMatch: RegExpExecArray | null;
   while ((citeMatch = citedRefRegex.exec(text)) !== null) {
@@ -196,8 +227,12 @@ export function checkDataContinuity(text: string): { issues: QAIssue[]; stats: D
     const refKey = `${refType.toLowerCase()} ${refNum.toLowerCase()}`;
     stats.tablesReferenced.push(`${refType} ${refNum}`);
 
-    // If document has defined at least one Table/Figure but NOT this specific cited one:
-    if (definedRefs.size > 0 && !definedRefs.has(refKey)) {
+    // Emit only for Figure/Appendix here since Table/Exhibit/Annexure are tracked with full metadata in citationIntelligence
+    if (
+      /^(?:figure|appendix)$/i.test(refType) &&
+      definedRefs.size > 0 &&
+      !definedRefs.has(refKey)
+    ) {
       stats.inconsistenciesDetected++;
       issues.push({
         id: `dc-ref-${idCounter++}`,
@@ -212,7 +247,7 @@ export function checkDataContinuity(text: string): { issues: QAIssue[]; stats: D
         lineNumber: getLineNumber(text, citeMatch.index),
         ruleId: 'broken-cross-reference',
         autoApplicable: false,
-        explanation: `Reports should not contain dangling references to non-existent figures or tables. Existing items defined: ${Array.from(definedRefs).join(', ')}.`,
+        explanation: `Reports should not contain dangling references to non-existent figures or appendices. Existing items defined: ${Array.from(definedRefs).join(', ')}.`,
       });
     }
   }

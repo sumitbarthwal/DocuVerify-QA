@@ -1,5 +1,6 @@
 import { QAIssue } from '../types';
 import { getLineNumber } from './grammarRules';
+import { maskNonProse } from './textSanitizer';
 
 export interface NumberContextEvaluation {
   isIdentifier: boolean;
@@ -270,7 +271,8 @@ export function formatNumberWithCommas(numStr: string, isIndianFormat: boolean =
  * Robust scan for Continuous Identifiers that mistakenly have commas.
  * (e.g. Case ID: 104,928 -> 104928; Policy No: 98,451,203 -> 98451203; PIN: 110,001 -> 110001; License No: 48,39,201 -> 4839201)
  */
-export function scanContinuousIdentifiersWithCommas(text: string): QAIssue[] {
+export function scanContinuousIdentifiersWithCommas(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
   const processedOffsets = new Set<number>();
@@ -339,15 +341,16 @@ export function scanContinuousIdentifiersWithCommas(text: string): QAIssue[] {
  * (e.g. $50000 -> $50,000; Rs. 45000 -> Rs. 45,000; USD 620000 -> USD 620,000; Salvage Value: 12500 -> Salvage Value: 12,500)
  * Strictly excludes continuous identifiers, years, dates, codes, and measurements.
  */
-export function scanCurrencyThousandsSeparators(text: string): QAIssue[] {
+export function scanCurrencyThousandsSeparators(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
   // Determine dominant document currency convention (Indian format vs International)
-  const isIndianDoc = /\b(?:₹|INR|Rs\.?|lakh|crore)\b/i.test(text);
+  const isIndianDoc = /\b(?:INR|Rs\.?|lakh|crore)\b|₹/i.test(text);
 
   // Pattern A: Number directly attached to or preceded by a currency symbol ($50000, €25000, £12500, ₹150000)
-  const symbolCurrencyRegex = /([$€£¥₹])\s*(\d{4,}(?:\.\d+)?)\b/g;
+  const symbolCurrencyRegex = /([$€£¥₹])\s*(?<![\d,.])(\d{4,}(?:\.\d+)?)(?![\d,a-zA-Z])/g;
   let symMatch: RegExpExecArray | null;
   while ((symMatch = symbolCurrencyRegex.exec(text)) !== null) {
     const symbol = symMatch[1];
@@ -385,7 +388,7 @@ export function scanCurrencyThousandsSeparators(text: string): QAIssue[] {
   }
 
   // Pattern B: Number preceded by Currency Code (e.g. "USD 620000", "Rs. 45000", "INR 150000", "EUR 25000")
-  const codePrefixRegex = /\b(USD|EUR|GBP|INR|Rs\.?|CAD|AUD|SGD|CHF|AED)\s+(\d{4,}(?:\.\d+)?)\b/gi;
+  const codePrefixRegex = /\b(USD|EUR|GBP|INR|Rs\.?|CAD|AUD|SGD|CHF|AED)\s+(?<![\d,.])(\d{4,}(?:\.\d+)?)(?![\d,a-zA-Z])/gi;
   let codeMatch: RegExpExecArray | null;
   while ((codeMatch = codePrefixRegex.exec(text)) !== null) {
     const code = codeMatch[1];
@@ -422,7 +425,7 @@ export function scanCurrencyThousandsSeparators(text: string): QAIssue[] {
   }
 
   // Pattern C: Number followed by Currency Code (e.g. "620000 USD", "45000 INR", "50000 dollars")
-  const codeSuffixRegex = /\b(\d{4,}(?:\.\d+)?)\s+(USD|EUR|GBP|INR|dollars|euros|pounds|rupees)\b/gi;
+  const codeSuffixRegex = /(?<![\d,.])\b(\d{4,}(?:\.\d+)?)(?![\d,])\s+(USD|EUR|GBP|INR|dollars|euros|pounds|rupees)\b/gi;
   let suffixMatch: RegExpExecArray | null;
   while ((suffixMatch = codeSuffixRegex.exec(text)) !== null) {
     const rawNum = suffixMatch[1];
@@ -461,7 +464,7 @@ export function scanCurrencyThousandsSeparators(text: string): QAIssue[] {
   // Pattern D: Explicit financial/loss assessment schedule line items without currency symbols:
   // e.g. "Salvage Value: 12500" or "Net Assessed Liability: 104500" or "Gross Loss Assessed: 140000"
   const finLineRegex = new RegExp(
-    `(${FINANCIAL_LINE_KEYWORDS.source})\\s*[:=–-]?\\s*\\b(\\d{4,}(?:\\.\\d+)?)\\b`,
+    `(${FINANCIAL_LINE_KEYWORDS.source})\\s*[:=–-]?\\s*(?<![\\d,.])\\b(\\d{4,}(?:\\.\\d+)?)(?![\\d,a-zA-Z])`,
     'gi'
   );
   let finLineMatch: RegExpExecArray | null;

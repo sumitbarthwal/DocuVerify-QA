@@ -1,5 +1,11 @@
 import { QAIssue } from '../types';
 import { getLineNumber } from './grammarRules';
+import {
+  maskNonProse,
+  computeLineStartOffsets,
+  parseFlexibleNumber,
+  formatCurrencyAmount,
+} from './textSanitizer';
 
 export interface TableCalculationAudit {
   tableName: string;
@@ -51,7 +57,7 @@ const MAGNITUDES: Record<string, number> = {
 };
 
 /**
- * Converts English written number string (e.g. "One Million Two Hundred Thousand", "Fifty-Five Thousand") to a number.
+ * Converts English written number string (e.g. "One Million Two Hundred Thousand", "Fifty-Five Thousand", "Twelve Lakhs") to a number.
  */
 export function wordsToNumber(text: string): number | null {
   const cleaned = text
@@ -92,66 +98,71 @@ export function wordsToNumber(text: string): number | null {
 /**
  * Parses financial figures from cell strings like "$12,450.00", "₹ 5,00,000", "(2,500)"
  */
-function parseFinancialCell(str: string): { value: number; currency?: string; raw: string } | null {
+function parseFinancialCell(str: string): {
+  value: number;
+  currency?: string;
+  currencyCode?: string;
+  isIndianFormat: boolean;
+  isPercent: boolean;
+  raw: string;
+} | null {
   const clean = str.trim();
-  if (!clean) return null;
-
-  // Extract currency
-  const currMatch = clean.match(/[$€£¥₹]|USD|EUR|GBP|INR|Rs\.?/i);
-  const currency = currMatch ? currMatch[0] : undefined;
-
-  // Check for negative in parentheses: (1,200) -> -1200
-  let isNegative = false;
-  if (/^\(.*\)$/.test(clean) || clean.startsWith('-')) {
-    isNegative = true;
+  if (!clean || clean === '-' || clean === '—' || clean === '–' || /^N\/?A$/i.test(clean)) {
+    return null;
   }
 
-  // Strip non-numeric except digits and dot
-  const numPart = clean.replace(/[$€£¥₹a-zA-Z,\s\(\)]/g, '');
-  if (!numPart || isNaN(Number(numPart))) return null;
+  const parsed = parseFlexibleNumber(clean);
+  if (!parsed) return null;
 
-  const val = parseFloat(numPart) * (isNegative ? -1 : 1);
-  return { value: val, currency, raw: clean };
+  return {
+    value: parsed.value,
+    currency: parsed.currencySymbol,
+    currencyCode: parsed.currencyCode,
+    isIndianFormat: parsed.isIndianFormat,
+    isPercent: clean.endsWith('%'),
+    raw: clean,
+  };
 }
 
 /**
  * Intelligent Table Math & Arithmetic Column/Row Checker
  */
-export function verifyTableCalculations(documentText: string): {
+export function verifyTableCalculations(rawDocumentText: string): {
   issues: QAIssue[];
   tableAudits: TableCalculationAudit[];
 } {
+  const documentText = maskNonProse(rawDocumentText);
   const issues: QAIssue[] = [];
   const tableAudits: TableCalculationAudit[] = [];
   let idCounter = 1;
 
   const lines = documentText.split('\n');
+  const lineStartOffsets = computeLineStartOffsets(documentText);
   let inTable = false;
   let tableHeader: string[] = [];
   let tableRows: { cells: string[]; rawLine: string; lineIndex: number }[] = [];
   let tableTitle = 'Document Table';
-  let tableStartIndex = 0;
 
   const processCurrentTable = () => {
     if (tableRows.length < 2 || tableHeader.length < 2) return;
 
-    // Check each column for numbers
     const numCols = tableHeader.length;
 
     for (let colIdx = 0; colIdx < numCols; colIdx++) {
       const colName = tableHeader[colIdx] || `Column ${colIdx + 1}`;
-      
-      // Look for a row labeled Total or Subtotal
+      if (/(?:%|percent|pct|rate|ratio|margin|share)/i.test(colName) && colIdx > 0) {
+        // Check if column is pure percentage breakdown
+      }
+
+      // Look for a row labeled Total / Subtotal / Net Payable
       let totalRowIndex = -1;
       let totalCellRaw = '';
-      let isTotalRow = false;
 
       for (let r = tableRows.length - 1; r >= 0; r--) {
         const firstFewCells = tableRows[r].cells.slice(0, 3).join(' ').toLowerCase();
-        if (/(?:total|subtotal|grand\s*total|net\s*payable|sum|aggregate)/i.test(firstFewCells)) {
+        if (/(?:total|subtotal|grand\s*total|net\s*(?:payable|assessed|liability|loss)|sum|aggregate)/i.test(firstFewCells)) {
           totalRowIndex = r;
           totalCellRaw = tableRows[r].cells[colIdx] || '';
-          isTotalRow = true;
           break;
         }
       }
@@ -160,29 +171,63 @@ export function verifyTableCalculations(documentText: string): {
         const parsedTotal = parseFinancialCell(totalCellRaw);
         if (!parsedTotal) continue;
 
-        // Sum up preceding items in this column
-        let calculatedSum = 0;
+        let additiveSum = 0;
+        let deductionAwareSum = 0;
+        let hasDeductionRow = false;
         let validItemCount = 0;
         let lastCurrency = parsedTotal.currency;
+        let lastCurrencyCode = parsedTotal.currencyCode;
+        let isIndian = parsedTotal.isIndianFormat;
 
         for (let r = 0; r < totalRowIndex; r++) {
+          const rowLabel = (tableRows[r].cells[0] || '').toLowerCase();
           const cellVal = parseFinancialCell(tableRows[r].cells[colIdx] || '');
           if (cellVal && !isNaN(cellVal.value)) {
-            calculatedSum += cellVal.value;
-            validItemCount++;
-            if (!lastCurrency && cellVal.currency) {
-              lastCurrency = cellVal.currency;
+            const isDeduction =
+              /^(?:less\b|deduct\b)/i.test(rowLabel) ||
+              /\b(?:depreciation|salvage|excess|deductible|scrap|discount|tds|allowance)\b/i.test(rowLabel);
+
+            additiveSum += cellVal.value;
+            if (isDeduction && cellVal.value > 0) {
+              hasDeductionRow = true;
+              deductionAwareSum -= cellVal.value;
+            } else {
+              deductionAwareSum += cellVal.value;
             }
+
+            validItemCount++;
+            if (!lastCurrency && cellVal.currency) lastCurrency = cellVal.currency;
+            if (!lastCurrencyCode && cellVal.currencyCode) lastCurrencyCode = cellVal.currencyCode;
+            if (cellVal.isIndianFormat) isIndian = true;
           }
         }
 
         if (validItemCount >= 2) {
+          // If deduction rows exist and net-after-deductions matches reported total, treat deduction-aware sum as canonical
+          const diffAdditive = Math.abs(additiveSum - parsedTotal.value);
+          const diffDeductionAware = Math.abs(deductionAwareSum - parsedTotal.value);
+          const useDeductionModel = hasDeductionRow && diffDeductionAware <= diffAdditive;
+          const calculatedSum = useDeductionModel ? deductionAwareSum : additiveSum;
           const diff = Math.abs(calculatedSum - parsedTotal.value);
-          const hasMismatch = diff > 0.05; // 5 cents margin for floating point
+          const hasMismatch = diff > 0.05;
 
-          const currPrefix = lastCurrency ? `${lastCurrency} ` : '';
-          const formattedCalculated = `${currPrefix}${calculatedSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-          const formattedReported = `${currPrefix}${parsedTotal.value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+          const decimals = totalCellRaw.includes('.') ? 2 : 0;
+          const formattedCalculated = parsedTotal.isPercent
+            ? `${calculatedSum.toFixed(decimals)}%`
+            : formatCurrencyAmount(calculatedSum, {
+                currencySymbol: lastCurrency,
+                currencyCode: lastCurrencyCode,
+                isIndianFormat: isIndian,
+                decimals,
+              });
+          const formattedReported = parsedTotal.isPercent
+            ? `${parsedTotal.value.toFixed(decimals)}%`
+            : formatCurrencyAmount(parsedTotal.value, {
+                currencySymbol: lastCurrency,
+                currencyCode: lastCurrencyCode,
+                isIndianFormat: isIndian,
+                decimals,
+              });
 
           const totalRow = tableRows[totalRowIndex];
           const lineNum = totalRow.lineIndex + 1;
@@ -192,7 +237,7 @@ export function verifyTableCalculations(documentText: string): {
             columnName: colName,
             calculatedSum,
             reportedSum: parsedTotal.value,
-            currencySymbol: lastCurrency,
+            currencySymbol: lastCurrency || lastCurrencyCode,
             difference: parsedTotal.value - calculatedSum,
             status: hasMismatch ? 'mismatch' : 'valid',
             lineNumber: lineNum,
@@ -202,7 +247,7 @@ export function verifyTableCalculations(documentText: string): {
 
           if (hasMismatch) {
             const rawLine = totalRow.rawLine;
-            const startOffset = documentText.indexOf(rawLine);
+            const exactStartOffset = lineStartOffsets[totalRow.lineIndex] ?? 0;
             const fixedLine = rawLine.replace(totalCellRaw, formattedCalculated);
 
             issues.push({
@@ -210,15 +255,15 @@ export function verifyTableCalculations(documentText: string): {
               category: 'data-continuity',
               severity: 'critical',
               title: `Arithmetic Mismatch in Table: ${colName}`,
-              description: `In "${tableTitle}", the reported ${colName} Total (${formattedReported}) does not match the sum of its row items (${formattedCalculated}). Discrepancy: ${currPrefix}${(parsedTotal.value - calculatedSum).toFixed(2)}.`,
+              description: `In "${tableTitle}", the reported ${colName} Total (${formattedReported}) does not match the ${useDeductionModel ? 'net calculation' : 'sum'} of its row items (${formattedCalculated}). Discrepancy: ${formatCurrencyAmount(parsedTotal.value - calculatedSum, { currencySymbol: lastCurrency, currencyCode: lastCurrencyCode, isIndianFormat: isIndian, decimals: 2 })}.`,
               originalText: rawLine.trim(),
               suggestedText: fixedLine.trim(),
-              startOffset: startOffset >= 0 ? startOffset : 0,
-              endOffset: startOffset >= 0 ? startOffset + rawLine.length : 0,
+              startOffset: exactStartOffset,
+              endOffset: exactStartOffset + rawLine.length,
               lineNumber: lineNum,
               ruleId: 'table-column-summation',
               autoApplicable: true,
-              explanation: `Sum of ${validItemCount} rows in column "${colName}" is ${formattedCalculated}. The reported total of ${formattedReported} is mathematically inconsistent.`,
+              explanation: `Computed ${useDeductionModel ? 'net total' : 'sum'} of ${validItemCount} rows in column "${colName}" is ${formattedCalculated}. The reported total of ${formattedReported} is mathematically inconsistent.`,
             });
           }
         }
@@ -251,21 +296,28 @@ export function verifyTableCalculations(documentText: string): {
           const expected = qty.value * rate.value;
           const diff = Math.abs(expected - amt.value);
           if (diff > 0.5) {
-            const curr = amt.currency || rate.currency || '$';
-            const fixedAmtStr = `${curr}${expected.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            const currSym = amt.currency || rate.currency || (!amt.currencyCode && !rate.currencyCode ? '$' : undefined);
+            const currCode = amt.currencyCode || rate.currencyCode;
+            const isIndian = amt.isIndianFormat || rate.isIndianFormat;
+            const fixedAmtStr = formatCurrencyAmount(expected, {
+              currencySymbol: currSym,
+              currencyCode: currCode,
+              isIndianFormat: isIndian,
+              decimals: row.cells[amtColIdx].includes('.') ? 2 : 0,
+            });
             const rawCell = row.cells[amtColIdx];
-            const startOffset = documentText.indexOf(row.rawLine);
+            const exactStartOffset = lineStartOffsets[row.lineIndex] ?? 0;
 
             issues.push({
               id: `math-row-eq-${idCounter++}`,
               category: 'data-continuity',
               severity: 'critical',
               title: `Row Calculation Mismatch: ${row.cells[0] || 'Item'}`,
-              description: `Quantity (${qty.value}) × Rate (${curr}${rate.value}) equals ${fixedAmtStr}, but the amount is listed as ${rawCell}.`,
+              description: `Quantity (${qty.value}) × Rate (${rate.raw}) equals ${fixedAmtStr}, but the amount is listed as ${rawCell}.`,
               originalText: row.rawLine.trim(),
               suggestedText: row.rawLine.replace(rawCell, fixedAmtStr).trim(),
-              startOffset: startOffset >= 0 ? startOffset : 0,
-              endOffset: startOffset >= 0 ? startOffset + row.rawLine.length : 0,
+              startOffset: exactStartOffset,
+              endOffset: exactStartOffset + row.rawLine.length,
               lineNumber: row.lineIndex + 1,
               ruleId: 'row-multiplication-integrity',
               autoApplicable: true,
@@ -281,7 +333,6 @@ export function verifyTableCalculations(documentText: string): {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
 
-    // Check if line before table is a title: e.g. "Table 1: Assessment of Loss"
     if (/^(?:table|schedule|annexure)\s*\d*\s*[:–-]/i.test(line)) {
       tableTitle = line;
     }
@@ -292,7 +343,6 @@ export function verifyTableCalculations(documentText: string): {
         .split('|')
         .map((c) => c.trim());
 
-      // Delimiter row
       if (cells.every((c) => /^[-:\s]+$/.test(c))) {
         continue;
       }
@@ -301,7 +351,6 @@ export function verifyTableCalculations(documentText: string): {
         inTable = true;
         tableHeader = cells;
         tableRows = [];
-        tableStartIndex = i;
       } else {
         tableRows.push({ cells, rawLine: lines[i], lineIndex: i });
       }
@@ -325,17 +374,18 @@ export function verifyTableCalculations(documentText: string): {
 
 /**
  * Intelligent Dual Expression Verification: Matches numbers written in digits with words in parentheses
- * Example: "$1,250,000 (One Million Two Hundred Thousand Dollars)"
+ * Example: "$1,250,000 (One Million Two Hundred Thousand Dollars)" or "₹12,00,000 (Twelve Lakhs Only)"
  */
-export function verifyDualNumberAndWordExpressions(documentText: string): {
+export function verifyDualNumberAndWordExpressions(rawDocumentText: string): {
   issues: QAIssue[];
   dualPairs: DualExpressionPair[];
 } {
+  const documentText = maskNonProse(rawDocumentText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
-  // Regex pattern matching "$1,250,000 (One Million Two Hundred Thousand Dollars)" or "50 (fifty) days"
-  const dualRegex = /([$€£¥₹]?\s*\d+(?:,\d{3})*(?:\.\d+)?)\s*\(\s*([a-zA-Z\s-]+?)(?:\s*(?:dollars|rupees|cents|days|months|hours|percent|only))?\s*\)/gi;
+  // Supports both international (1,250,000) and Indian (12,50,000) comma grouping plus INR/Rs.
+  const dualRegex = /((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?)\s*\(\s*([a-zA-Z\s-]+?)(?:\s*(?:dollars|rupees|euros|pounds|cents|days|months|hours|percent|only))?\s*\)/gi;
 
   let match: RegExpExecArray | null;
   const pairs: DualExpressionPair[] = [];
@@ -345,10 +395,11 @@ export function verifyDualNumberAndWordExpressions(documentText: string): {
     const numPart = match[1];
     const wordPart = match[2];
 
-    const numericVal = parseFloat(numPart.replace(/[$€£¥₹,\s]/g, ''));
+    const parsedNum = parseFlexibleNumber(numPart);
+    const numericVal = parsedNum ? parsedNum.value : NaN;
     const wordsVal = wordsToNumber(wordPart);
 
-    if (numericVal !== null && wordsVal !== null && !isNaN(numericVal)) {
+    if (!isNaN(numericVal) && wordsVal !== null) {
       const isMatch = Math.abs(numericVal - wordsVal) < 0.01;
       const lineNum = getLineNumber(documentText, match.index);
 

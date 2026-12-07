@@ -1,5 +1,6 @@
 import { QAIssue } from '../types';
 import { getLineNumber } from './grammarRules';
+import { maskNonProse, parseFlexibleNumber } from './textSanitizer';
 
 export interface WorkflowDateEntry {
   stageKey: string;
@@ -24,8 +25,30 @@ export interface IdentifierOccurrence {
   lineNumber: number;
 }
 
+function buildValidatedDate(year: number, monthIndex: number, day: number): { timestamp: number; formatted: string } | null {
+  if (year < 1900 || year > 2100 || monthIndex < 0 || monthIndex > 11 || day < 1 || day > 31) {
+    return null;
+  }
+  const d = new Date(year, monthIndex, day);
+  if (
+    isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== monthIndex ||
+    d.getDate() !== day
+  ) {
+    return null;
+  }
+  const yyyy = String(year).padStart(4, '0');
+  const mm = String(monthIndex + 1).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return {
+    timestamp: d.getTime(),
+    formatted: `${yyyy}-${mm}-${dd}`,
+  };
+}
+
 /**
- * Parses diverse date formats:
+ * Parses diverse date formats with strict Gregorian calendar validation (rejects rollovers like 30-Feb or 31-Apr):
  * - DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD
  * - 15 Aug 2024, 15th August 2024, 15-Aug-2024
  * - August 15, 2024, Aug 15 2024
@@ -33,7 +56,6 @@ export interface IdentifierOccurrence {
 export function parseSurveyingDate(raw: string): { timestamp: number; formatted: string } | null {
   const clean = raw.trim().replace(/(?:st|nd|rd|th)/gi, '');
 
-  // Month mapping
   const months: Record<string, number> = {
     jan: 0, january: 0,
     feb: 1, february: 1,
@@ -43,7 +65,7 @@ export function parseSurveyingDate(raw: string): { timestamp: number; formatted:
     jun: 5, june: 5,
     jul: 6, july: 6,
     aug: 7, august: 7,
-    sep: 8, september: 8,
+    sep: 8, sept: 8, september: 8,
     oct: 9, october: 9,
     nov: 10, november: 10,
     dec: 11, december: 11,
@@ -56,23 +78,14 @@ export function parseSurveyingDate(raw: string): { timestamp: number; formatted:
     let month = parseInt(dmyMatch[2], 10) - 1;
     const year = parseInt(dmyMatch[3], 10);
 
-    // Standard surveyor convention is DD/MM/YYYY unless month > 12
-    if (day > 12 && month <= 11) {
-      // Unambiguously DD/MM/YYYY
-    } else if (month > 11 && day <= 12) {
-      // Was MM/DD/YYYY
+    // Standard surveyor convention is DD/MM/YYYY unless second field > 12 (MM/DD/YYYY)
+    if (month > 11 && day <= 12) {
       const temp = day;
       day = month + 1;
       month = temp - 1;
     }
 
-    const d = new Date(year, month, day);
-    if (!isNaN(d.getTime())) {
-      return {
-        timestamp: d.getTime(),
-        formatted: d.toISOString().split('T')[0],
-      };
-    }
+    return buildValidatedDate(year, month, day);
   }
 
   // Pattern 2: YYYY-MM-DD
@@ -81,13 +94,7 @@ export function parseSurveyingDate(raw: string): { timestamp: number; formatted:
     const year = parseInt(ymdMatch[1], 10);
     const month = parseInt(ymdMatch[2], 10) - 1;
     const day = parseInt(ymdMatch[3], 10);
-    const d = new Date(year, month, day);
-    if (!isNaN(d.getTime())) {
-      return {
-        timestamp: d.getTime(),
-        formatted: d.toISOString().split('T')[0],
-      };
-    }
+    return buildValidatedDate(year, month, day);
   }
 
   // Pattern 3: 15 Aug 2024 or 15-Aug-2024 or 15 August 2024
@@ -97,13 +104,7 @@ export function parseSurveyingDate(raw: string): { timestamp: number; formatted:
     const mStr = verbal1[2].toLowerCase();
     const year = parseInt(verbal1[3], 10);
     if (months[mStr] !== undefined) {
-      const d = new Date(year, months[mStr], day);
-      if (!isNaN(d.getTime())) {
-        return {
-          timestamp: d.getTime(),
-          formatted: d.toISOString().split('T')[0],
-        };
-      }
+      return buildValidatedDate(year, months[mStr], day);
     }
   }
 
@@ -114,13 +115,7 @@ export function parseSurveyingDate(raw: string): { timestamp: number; formatted:
     const day = parseInt(verbal2[2], 10);
     const year = parseInt(verbal2[3], 10);
     if (months[mStr] !== undefined) {
-      const d = new Date(year, months[mStr], day);
-      if (!isNaN(d.getTime())) {
-        return {
-          timestamp: d.getTime(),
-          formatted: d.toISOString().split('T')[0],
-        };
-      }
+      return buildValidatedDate(year, months[mStr], day);
     }
   }
 
@@ -132,7 +127,8 @@ export function parseSurveyingDate(raw: string): { timestamp: number; formatted:
  * Validates: Date of Loss <= Date of Intimation <= Date of Initial Survey
  * <= Successive Visits / Re-inspection <= Assessment Sharing <= Consent Receipt / Final Report
  */
-export function checkSurveyingDateSequence(text: string): QAIssue[] {
+export function checkSurveyingDateSequence(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -240,7 +236,8 @@ export function checkSurveyingDateSequence(text: string): QAIssue[] {
  * Detects if a policy number (or claim number) is replaced in one section of the report
  * but mistakenly left unchanged (e.g. from an old template) in another section or in the notes!
  */
-export function checkSurveyingIdentifiers(text: string): QAIssue[] {
+export function checkSurveyingIdentifiers(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -365,7 +362,8 @@ export function checkSurveyingIdentifiers(text: string): QAIssue[] {
  * Compares figures itemized in the Assessment Table / Schedule of Loss
  * against figures cited in the "Notes to Assessment" or "Remarks on Assessment".
  */
-export function checkAssessmentTableVsNotes(text: string): QAIssue[] {
+export function checkAssessmentTableVsNotes(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -374,22 +372,22 @@ export function checkAssessmentTableVsNotes(text: string): QAIssue[] {
     {
       key: 'salvage',
       label: 'Salvage / Scrap Value',
-      regex: /\b(?:salvage(?:\s+value|\s+deduction|\s+recovery)?|scrap\s+value)\b[^\n\r$€£¥\d]{0,40}(?:[:=–-]|was|is|at|of|less)?\s*([$€£¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?)/gi,
+      regex: /\b(?:salvage(?:\s+value|\s+deduction|\s+recovery)?|scrap\s+value)\b[^\n\r$€£¥₹\d]{0,40}(?:[:=–-]|was|is|at|of|less)?\s*((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|M|B|k))?)/gi,
     },
     {
       key: 'depreciation',
       label: 'Depreciation Amount',
-      regex: /\b(?:depreciation(?:\s+deducted|\s+amount|\s+on\s+parts)?)\b[^\n\r$€£¥\d]{0,40}(?:[:=–-]|was|is|at|of|less)?\s*([$€£¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?)/gi,
+      regex: /\b(?:depreciation(?:\s+deducted|\s+amount|\s+on\s+parts)?)\b[^\n\r$€£¥₹\d]{0,40}(?:[:=–-]|was|is|at|of|less)?\s*((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|M|B|k))?)/gi,
     },
     {
       key: 'excess',
       label: 'Policy Excess / Deductible',
-      regex: /\b(?:policy\s+excess|deductible|compulsory\s+excess)\b[^\n\r$€£¥\d]{0,40}(?:[:=–-]|was|is|at|of|less)?\s*([$€£¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?)/gi,
+      regex: /\b(?:policy\s+excess|deductible|compulsory\s+excess)\b[^\n\r$€£¥₹\d]{0,40}(?:[:=–-]|was|is|at|of|less)?\s*((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|M|B|k))?)/gi,
     },
     {
       key: 'net_assessed',
       label: 'Net Assessed / Adjusted Liability',
-      regex: /\b(?:net\s+assessed(?:\s+loss|\s+amount)?|net\s+adjusted\s+loss|net\s+insurer'?s?\s+liability|net\s+claim\s+payable|final\s+assessed\s+amount)\b[^\n\r$€£¥\d]{0,40}(?:[:=–-]|was|is|at|of|totaling)?\s*([$€£¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?)/gi,
+      regex: /\b(?:net\s+assessed(?:\s+loss|\s+amount)?|net\s+adjusted\s+loss|net\s+insurer'?s?\s+liability|net\s+claim\s+payable|final\s+assessed\s+amount)\b[^\n\r$€£¥₹\d]{0,40}(?:[:=–-]|was|is|at|of|totaling)?\s*((?:[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|crores?|M|B|k))?)/gi,
     },
   ];
 
@@ -400,11 +398,11 @@ export function checkAssessmentTableVsNotes(text: string): QAIssue[] {
 
     while ((match = rx.exec(text)) !== null) {
       const rawNum = match[1].trim();
-      const numVal = parseFloat(rawNum.replace(/[$,€£¥\s]/g, ''));
-      if (!isNaN(numVal) && numVal > 0) {
+      const parsed = parseFlexibleNumber(rawNum);
+      if (parsed && parsed.value > 0) {
         mentions.push({
           rawNum,
-          numericVal: numVal,
+          numericVal: parsed.value,
           snippet: match[0],
           offset: match.index,
           line: getLineNumber(text, match.index),
@@ -447,7 +445,8 @@ export function checkAssessmentTableVsNotes(text: string): QAIssue[] {
  * - Place of Loss vs. Place of Survey Location mismatch without documented transit
  * - Unlinked Annexures / Exhibits (e.g., "Refer to Annexure IV" when Annexure IV doesn't exist)
  */
-export function checkUnlinkedMaterialParticulars(text: string): QAIssue[] {
+export function checkUnlinkedMaterialParticulars(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
@@ -557,7 +556,8 @@ export function checkUnlinkedMaterialParticulars(text: string): QAIssue[] {
  * - Photo timestamp/date pre-dating loss or inconsistent with survey timeline
  * - Gap in photo numbering sequence (e.g. Photo 1, Photo 2, Photo 4 -> Photo 3 missing)
  */
-export function checkPhotoPlateAndExhibitCorrelation(text: string): QAIssue[] {
+export function checkPhotoPlateAndExhibitCorrelation(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 

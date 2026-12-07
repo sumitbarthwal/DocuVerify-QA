@@ -36,6 +36,7 @@ interface QASidebarProps {
   onTriggerAiScan?: () => void;
   isAiScanning?: boolean;
   aiAvailable?: boolean;
+  onAddCustomDictionaryTerm?: (term: string) => void;
 }
 
 export const QASidebar: React.FC<QASidebarProps> = ({
@@ -53,6 +54,7 @@ export const QASidebar: React.FC<QASidebarProps> = ({
   onTriggerAiScan,
   isAiScanning = false,
   aiAvailable = true,
+  onAddCustomDictionaryTerm,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<QACategory | 'all'>('all');
   const [searchFilter, setSearchFilter] = useState('');
@@ -93,10 +95,10 @@ export const QASidebar: React.FC<QASidebarProps> = ({
   const uniformityCount = uniformityIssues.length;
   const placeholderCount = placeholderIssues.length;
 
-  const dataContinuityApplicable = dataContinuityIssues.filter(i => !i.ignored && i.suggestedText && i.suggestedText !== i.originalText).length;
-  const grammarApplicable = grammarIssues.filter(i => !i.ignored && i.suggestedText && i.suggestedText !== i.originalText).length;
-  const uniformityApplicable = uniformityIssues.filter(i => !i.ignored && i.suggestedText && i.suggestedText !== i.originalText).length;
-  const placeholderApplicable = placeholderIssues.filter(i => !i.ignored && i.suggestedText && i.suggestedText !== i.originalText).length;
+  const dataContinuityApplicable = dataContinuityIssues.filter(i => i.autoApplicable && !i.ignored && i.suggestedText !== undefined && i.suggestedText !== i.originalText).length;
+  const grammarApplicable = grammarIssues.filter(i => i.autoApplicable && !i.ignored && i.suggestedText !== undefined && i.suggestedText !== i.originalText).length;
+  const uniformityApplicable = uniformityIssues.filter(i => i.autoApplicable && !i.ignored && i.suggestedText !== undefined && i.suggestedText !== i.originalText).length;
+  const placeholderApplicable = placeholderIssues.filter(i => i.autoApplicable && !i.ignored && i.suggestedText !== undefined && i.suggestedText !== i.originalText).length;
 
   // Displayed subsets
   const displayedDataContinuity = displayedIssues.filter(i => i.category === 'data-continuity');
@@ -326,7 +328,7 @@ export const QASidebar: React.FC<QASidebarProps> = ({
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <h4 className="font-bold text-xs text-indigo-950">AI Extended Deep Scan</h4>
                     <span className="text-[10px] px-1.5 py-0.2 bg-indigo-100 text-indigo-800 border border-indigo-200 rounded font-semibold">
-                      Gemini 3.8 Flash
+                      Gemini 4 Flash
                     </span>
                   </div>
                   <p className="text-[11px] text-indigo-800/80 mt-0.5 leading-snug">
@@ -420,6 +422,7 @@ export const QASidebar: React.FC<QASidebarProps> = ({
                 onSelect={() => onSelectIssue(issue.id)}
                 onApply={() => onApplyIssue(issue)}
                 onIgnore={() => onIgnoreIssue(issue.id)}
+                onAddToDictionary={onAddCustomDictionaryTerm}
               />
             ))}
           </div>
@@ -459,6 +462,7 @@ export const QASidebar: React.FC<QASidebarProps> = ({
                       onSelect={() => onSelectIssue(issue.id)}
                       onApply={() => onApplyIssue(issue)}
                       onIgnore={() => onIgnoreIssue(issue.id)}
+                      onAddToDictionary={onAddCustomDictionaryTerm}
                     />
                   ))}
                 </div>
@@ -498,6 +502,7 @@ export const QASidebar: React.FC<QASidebarProps> = ({
                       onSelect={() => onSelectIssue(issue.id)}
                       onApply={() => onApplyIssue(issue)}
                       onIgnore={() => onIgnoreIssue(issue.id)}
+                      onAddToDictionary={onAddCustomDictionaryTerm}
                     />
                   ))}
                 </div>
@@ -537,6 +542,7 @@ export const QASidebar: React.FC<QASidebarProps> = ({
                       onSelect={() => onSelectIssue(issue.id)}
                       onApply={() => onApplyIssue(issue)}
                       onIgnore={() => onIgnoreIssue(issue.id)}
+                      onAddToDictionary={onAddCustomDictionaryTerm}
                     />
                   ))}
                 </div>
@@ -576,6 +582,7 @@ export const QASidebar: React.FC<QASidebarProps> = ({
                       onSelect={() => onSelectIssue(issue.id)}
                       onApply={() => onApplyIssue(issue)}
                       onIgnore={() => onIgnoreIssue(issue.id)}
+                      onAddToDictionary={onAddCustomDictionaryTerm}
                     />
                   ))}
                 </div>
@@ -595,6 +602,7 @@ interface IssueCardProps {
   onSelect: () => void;
   onApply: () => void;
   onIgnore: () => void;
+  onAddToDictionary?: (term: string) => void;
 }
 
 function IssueCard({
@@ -603,6 +611,7 @@ function IssueCard({
   onSelect,
   onApply,
   onIgnore,
+  onAddToDictionary,
 }: IssueCardProps) {
   const [showExplanation, setShowExplanation] = useState(false);
 
@@ -822,10 +831,20 @@ function IssueCard({
       )}
 
       {/* Action Buttons */}
-      <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100" onClick={(e) => e.stopPropagation()}>
+      <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100 flex-wrap" onClick={(e) => e.stopPropagation()}>
+        {onAddToDictionary && issue.originalText && issue.originalText.trim().length >= 2 && issue.originalText.trim().length <= 40 && (
+          <button
+            type="button"
+            onClick={() => onAddToDictionary(issue.originalText.trim())}
+            className="mr-auto px-2 py-1 text-[11px] text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded transition font-medium cursor-pointer whitespace-nowrap"
+            title={`Always ignore "${issue.originalText.trim()}" across audits`}
+          >
+            Ignore Always
+          </button>
+        )}
         <button
           onClick={onIgnore}
-          className="px-2.5 py-1 text-xs text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded transition font-medium flex items-center gap-1"
+          className="px-2.5 py-1 text-xs text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded transition font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
           title="Dismiss this alert without changing text"
         >
           <X className="w-3 h-3" />
@@ -836,7 +855,7 @@ function IssueCard({
           <button
             id={`btn-apply-fix-${issue.id}`}
             onClick={onApply}
-            className="px-3 py-1 text-xs bg-emerald-600 hover:bg-emerald-700 text-white rounded font-semibold transition flex items-center gap-1 shadow-2xs"
+            className="px-3 py-1 text-xs bg-emerald-600 hover:bg-emerald-700 text-white rounded font-semibold transition flex items-center gap-1 shadow-2xs cursor-pointer whitespace-nowrap"
             title="Auto-apply correction (User Pass)"
           >
             <Check className="w-3 h-3" />

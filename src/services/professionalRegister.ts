@@ -1,5 +1,6 @@
 import { QAIssue } from '../types';
 import { getLineNumber } from './grammarRules';
+import { maskNonProse } from './textSanitizer';
 
 interface HomophoneRule {
   pattern: RegExp;
@@ -63,7 +64,7 @@ const PROFESSIONAL_REGISTER_RULES: HomophoneRule[] = [
     pattern: /\b(compliment)\s+(?:the\s+system|the\s+structure|each\s+other|the\s+report)\b/gi,
     confusedWord: 'compliment',
     correctWord: 'complement',
-    explanation: '"Compliment" means praise. "Complement" means to complete or enhance nicely.',
+    explanation: '"Compliment" means praise. "Complement" means to complete or enhance.',
     severity: 'warning',
   },
   {
@@ -80,16 +81,51 @@ const PROFESSIONAL_REGISTER_RULES: HomophoneRule[] = [
     explanation: '"Proceed" means to continue or go forward. "Precede" means to come before in time.',
     severity: 'warning',
   },
+  {
+    pattern: /\b(wave)\s+(?:the\s+(?:fee|deductible|excess|requirement|right|claim|condition))\b/gi,
+    confusedWord: 'wave',
+    correctWord: 'waive',
+    explanation: '"Waive" means to relinquish a right, fee, or requirement. "Wave" refers to a hand gesture or fluid motion.',
+    severity: 'warning',
+  },
+  {
+    pattern: /\b(breech)\s+of\s+(?:contract|warranty|policy|duty|trust|terms)\b/gi,
+    confusedWord: 'breech',
+    correctWord: 'breach',
+    explanation: '"Breach" denotes a violation or failure to uphold a contract/warranty.',
+    severity: 'critical',
+  },
+  {
+    pattern: /\b(?:regulatory|governing|statutory)\s+(statue|statues)\b/gi,
+    confusedWord: 'statue',
+    correctWord: 'statute',
+    explanation: '"Statute" is a written law/enactment. "Statue" refers to a sculpted figure.',
+    severity: 'critical',
+  },
+  {
+    pattern: /\b(appraise)\s+(?:the\s+(?:insured|board|client|underwriter|committee))\s+of\b/gi,
+    confusedWord: 'appraise',
+    correctWord: 'apprise',
+    explanation: '"Apprise" means to inform or notify someone. "Appraise" means to assess the monetary value of an asset.',
+    severity: 'warning',
+  },
+  {
+    pattern: /\blegal\s+(council)\b/gi,
+    confusedWord: 'council',
+    correctWord: 'counsel',
+    explanation: '"Counsel" refers to a legal advisor or advice. "Council" is a deliberative assembly or board.',
+    severity: 'warning',
+  },
 ];
 
 /**
  * Intelligent Professional Register & Homophone Quality Engine
  */
-export function checkProfessionalRegister(documentText: string): QAIssue[] {
+export function checkProfessionalRegister(rawDocumentText: string): QAIssue[] {
+  const documentText = maskNonProse(rawDocumentText);
   const issues: QAIssue[] = [];
   let idCounter = 1;
 
-  // 1. Homophones & Technical Confusions
   for (const rule of PROFESSIONAL_REGISTER_RULES) {
     let match: RegExpExecArray | null;
     const regex = new RegExp(rule.pattern.source, rule.pattern.flags);
@@ -98,10 +134,13 @@ export function checkProfessionalRegister(documentText: string): QAIssue[] {
       const fullMatch = match[0];
       const confused = match[1];
       const corrected = fullMatch.replace(new RegExp(`\\b${confused}\\b`, 'i'), (m) => {
-        // preserve casing
+        const target =
+          m.toLowerCase().endsWith('s') && !rule.correctWord.endsWith('s')
+            ? `${rule.correctWord}s`
+            : rule.correctWord;
         return m[0] === m[0].toUpperCase()
-          ? rule.correctWord.charAt(0).toUpperCase() + rule.correctWord.slice(1)
-          : rule.correctWord;
+          ? target.charAt(0).toUpperCase() + target.slice(1)
+          : target;
       });
 
       const lineNum = getLineNumber(documentText, match.index);
@@ -122,32 +161,6 @@ export function checkProfessionalRegister(documentText: string): QAIssue[] {
         explanation: rule.explanation,
       });
     }
-  }
-
-  // 2. Accidental Repeated Duplicated Words: "the the", "and and", "in in", "of of"
-  const duplicateWordRegex = /\b(the|and|in|of|that|is|to|for|with|on|at|by|from|this|these)\s+(\1)\b/gi;
-  let dupMatch: RegExpExecArray | null;
-
-  while ((dupMatch = duplicateWordRegex.exec(documentText)) !== null) {
-    const fullMatch = dupMatch[0];
-    const singleWord = dupMatch[1];
-    const lineNum = getLineNumber(documentText, dupMatch.index);
-
-    issues.push({
-      id: `prof-dup-word-${idCounter++}`,
-      category: 'typography',
-      severity: 'warning',
-      title: `Accidental Duplicate Word: "${singleWord} ${singleWord}"`,
-      description: `The word "${singleWord}" is duplicated consecutively.`,
-      originalText: fullMatch,
-      suggestedText: singleWord,
-      startOffset: dupMatch.index,
-      endOffset: dupMatch.index + fullMatch.length,
-      lineNumber: lineNum,
-      ruleId: 'duplicate-consecutive-word',
-      autoApplicable: true,
-      explanation: `Consecutive identical words are unintentional typing errors that detract from document quality.`,
-    });
   }
 
   return issues;

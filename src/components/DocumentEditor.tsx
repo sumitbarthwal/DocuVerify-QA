@@ -50,6 +50,7 @@ interface DocumentEditorProps {
   onApplyFix?: (issue: QAIssue) => void;
   onApplyManualFix?: (issue: QAIssue, replacement: string) => void;
   onIgnoreIssue?: (issueId: string) => void;
+  onAddCustomDictionaryTerm?: (term: string) => void;
   onOpenExportPreview?: () => void;
   filename?: string;
   onApplyAllVerified?: () => void;
@@ -78,6 +79,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   onApplyFix,
   onApplyManualFix,
   onIgnoreIssue,
+  onAddCustomDictionaryTerm,
   onOpenExportPreview,
   filename,
   onApplyAllVerified,
@@ -743,6 +745,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
             setOverlayTargetRect(null);
             onSelectIssue(null);
           }}
+          onAddCustomDictionaryTerm={onAddCustomDictionaryTerm}
           onClose={() => {
             setOverlayActiveIssue(null);
             setOverlayTargetRect(null);
