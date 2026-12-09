@@ -1,5 +1,10 @@
+import JSZip from 'jszip';
 import { QAIssue, AISuggestionOption, AIExecutiveSummaryResult } from '../types';
 import { runFullDocumentQA } from './qaEngine';
+import { verifyTableCalculations, verifyInlineEquations } from './advancedMathEngine';
+import { scanImpossibleNumericValues } from './numberIntelligence';
+import { analyzeDocumentTimeline } from './timelineIntelligence';
+import { detectGrammarAndPunctuationIssues } from './grammarRules';
 
 export interface AIServiceStatus {
   online: boolean;
@@ -273,4 +278,314 @@ function generateClientExecutiveSummary(
       'Export final verified document to Microsoft Word (.docx) to preserve native OpenXML formatting and styles.',
     ],
   };
+}
+
+export interface OcrImagePayload {
+  imageIndex: number;
+  alt: string;
+  src: string;
+  mimeType: string;
+  base64Data: string;
+}
+
+export interface OcrExtractedImageSummary {
+  imageIndex: number;
+  summary: string;
+  extractedText: string;
+  detectedNumbers?: string[];
+  calculationsFound?: string[];
+}
+
+/**
+ * Normalizes any image source (data:, blob:, SVG, etc.) to a bounded PNG/JPEG base64 string for OCR.
+ */
+async function normalizeImageSourceToBase64(
+  src: string
+): Promise<{ mimeType: string; base64Data: string } | null> {
+  if (typeof document === 'undefined') {
+    const m = src.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+    if (m) return { mimeType: m[1], base64Data: m[2] };
+    return null;
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const natW = Math.max(1, img.naturalWidth || img.width || 400);
+        const natH = Math.max(1, img.naturalHeight || img.height || 300);
+        const maxDim = 1600;
+        const ratio = Math.min(1, maxDim / Math.max(natW, natH));
+        const outW = Math.max(1, Math.round(natW * ratio));
+        const outH = Math.max(1, Math.round(natH * ratio));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.drawImage(img, 0, 0, outW, outH);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+        const commaIdx = dataUrl.indexOf(',');
+        resolve({
+          mimeType: 'image/jpeg',
+          base64Data: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '',
+        });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+/**
+ * Collects document photographs from either a single targeted image, DOM stage, Markdown, or DOCX ZIP package.
+ */
+export async function collectDocumentImagesForOcr(params: {
+  docxBuffer?: ArrayBuffer | null;
+  markdownContent?: string;
+  rootContainer?: HTMLElement | null;
+  singleImage?: { imageIndex: number; src: string; alt: string };
+}): Promise<OcrImagePayload[]> {
+  const candidates: Array<{ imageIndex: number; src: string; alt: string }> = [];
+
+  if (params.singleImage) {
+    candidates.push(params.singleImage);
+  } else {
+    if (params.rootContainer) {
+      const domImgs = Array.from(params.rootContainer.querySelectorAll('img'));
+      domImgs.forEach((imgEl, idx) => {
+        if (imgEl.src) {
+          candidates.push({
+            imageIndex: idx,
+            src: imgEl.src,
+            alt: imgEl.alt || `Photo ${idx + 1}`,
+          });
+        }
+      });
+    }
+
+    if (candidates.length === 0 && params.markdownContent) {
+      const imgRegex = /!\[(.*?)\]\((.*?)\)/g;
+      let match: RegExpExecArray | null;
+      let idx = 0;
+      while ((match = imgRegex.exec(params.markdownContent)) !== null) {
+        if (match[2]) {
+          candidates.push({
+            imageIndex: idx++,
+            src: match[2],
+            alt: match[1] || `Photo ${idx}`,
+          });
+        }
+      }
+    }
+
+    if (candidates.length === 0 && params.docxBuffer && params.docxBuffer.byteLength > 0) {
+      try {
+        const zip = await JSZip.loadAsync(params.docxBuffer);
+        const mediaFiles = Object.keys(zip.files)
+          .filter((p) => p.startsWith('word/media/') && !zip.files[p].dir)
+          .sort();
+        for (let i = 0; i < Math.min(mediaFiles.length, 10); i++) {
+          const path = mediaFiles[i];
+          const b64 = await zip.files[path].async('base64');
+          const ext = (path.split('.').pop() || 'png').toLowerCase();
+          const mime =
+            ext === 'jpg' || ext === 'jpeg'
+              ? 'image/jpeg'
+              : ext === 'webp'
+              ? 'image/webp'
+              : ext === 'gif'
+              ? 'image/gif'
+              : 'image/png';
+          candidates.push({
+            imageIndex: i,
+            src: `data:${mime};base64,${b64}`,
+            alt: path.replace('word/media/', ''),
+          });
+        }
+      } catch {
+        // Ignore corrupt zip
+      }
+    }
+  }
+
+  const payloads: OcrImagePayload[] = [];
+  for (const cand of candidates.slice(0, 10)) {
+    const normalized = await normalizeImageSourceToBase64(cand.src);
+    if (normalized && normalized.base64Data.length > 20) {
+      payloads.push({
+        imageIndex: cand.imageIndex,
+        alt: cand.alt,
+        src: cand.src,
+        mimeType: normalized.mimeType,
+        base64Data: normalized.base64Data,
+      });
+    }
+  }
+
+  return payloads;
+}
+
+/**
+ * Runs multimodal Gemini Vision OCR + deterministic math/timeline/grammar cross-checks
+ * across extracted photograph text and the body of the document.
+ */
+export async function runImageOcrCrossCheck(
+  documentText: string,
+  images: OcrImagePayload[],
+  filename?: string
+): Promise<{
+  success: boolean;
+  issues: QAIssue[];
+  extractedImages: OcrExtractedImageSummary[];
+  model?: string;
+  error?: string;
+}> {
+  if (!images || images.length === 0) {
+    return {
+      success: false,
+      issues: [],
+      extractedImages: [],
+      error: 'No decodable photographs were found in this document.',
+    };
+  }
+
+  try {
+    const res = await fetch('/api/ai/ocr-cross-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        documentText,
+        filename,
+        images: images.map((img) => ({
+          imageIndex: img.imageIndex,
+          alt: img.alt,
+          mimeType: img.mimeType,
+          base64Data: img.base64Data,
+        })),
+      }),
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      let errMsg = 'OCR cross-check service is unavailable.';
+      if (contentType.includes('application/json')) {
+        const errBody = await res.json().catch(() => null);
+        if (errBody?.error) errMsg = errBody.error;
+      }
+      return {
+        success: false,
+        issues: [],
+        extractedImages: [],
+        error: errMsg,
+      };
+    }
+
+    const data = await res.json();
+    const extractedImages: OcrExtractedImageSummary[] = Array.isArray(data.extractedImages)
+      ? data.extractedImages
+      : [];
+    const aiFindings: any[] = Array.isArray(data.findings) ? data.findings : [];
+
+    const imgAltMap = new Map<number, string>();
+    images.forEach((im) => imgAltMap.set(im.imageIndex, im.alt));
+    const extractedMap = new Map<number, string>();
+    extractedImages.forEach((ex) => extractedMap.set(ex.imageIndex, ex.extractedText || ex.summary || ''));
+
+    const ocrIssues: QAIssue[] = aiFindings.map((f, idx) => {
+      const hasDocMatch = typeof f.startOffset === 'number' && f.startOffset >= 0 && f.endOffset > f.startOffset;
+      const imgIdx = typeof f.imageIndex === 'number' ? f.imageIndex : 0;
+      const imageAlt = imgAltMap.get(imgIdx) || `Photo ${imgIdx + 1}`;
+      const matchedDoc = f.matchedDocumentText || '';
+      const suggestedFix = f.suggestedFix || '';
+
+      return {
+        id: f.id || `ocr-ai-${Date.now()}-${idx}`,
+        category: 'data-continuity',
+        severity: f.severity === 'critical' || f.severity === 'suggestion' ? f.severity : 'warning',
+        title: f.title || `Photo ${imgIdx + 1} Cross-Check Finding`,
+        description: `${f.description}${f.imageSnippet ? ` [In photo: "${f.imageSnippet}"]` : ''}`,
+        originalText: hasDocMatch ? matchedDoc : f.imageSnippet || imageAlt,
+        suggestedText: suggestedFix || (hasDocMatch ? matchedDoc : f.imageSnippet || ''),
+        startOffset: hasDocMatch ? f.startOffset : -1,
+        endOffset: hasDocMatch ? f.endOffset : -1,
+        lineNumber: typeof f.lineNumber === 'number' ? f.lineNumber : 1,
+        ruleId: `ocr-${f.conflictType || 'cross-check'}`,
+        autoApplicable: Boolean(hasDocMatch && suggestedFix && suggestedFix !== matchedDoc),
+        explanation: `Extracted from ${imageAlt} via multimodal OCR and verified against document text.`,
+        isAiGenerated: true,
+        aiConfidence: 0.92,
+        sourceType: 'image-ocr',
+        imageIndex: imgIdx,
+        imageAlt,
+        ocrExtractedText: extractedMap.get(imgIdx) || f.imageSnippet || '',
+      };
+    });
+
+    // Deterministic verification pass over every OCR-extracted text block
+    for (const ext of extractedImages) {
+      const ocrText = (ext.extractedText || '').trim();
+      if (ocrText.length < 12) continue;
+
+      const imgIdx = typeof ext.imageIndex === 'number' ? ext.imageIndex : 0;
+      const imageAlt = imgAltMap.get(imgIdx) || `Photo ${imgIdx + 1}`;
+
+      const detIssues: QAIssue[] = [
+        ...verifyTableCalculations(ocrText).issues,
+        ...verifyInlineEquations(ocrText),
+        ...scanImpossibleNumericValues(ocrText),
+        ...analyzeDocumentTimeline(ocrText).issues,
+        ...detectGrammarAndPunctuationIssues(ocrText).filter((g) => g.severity === 'critical'),
+      ];
+
+      for (const det of detIssues.slice(0, 5)) {
+        const duplicateExists = ocrIssues.some(
+          (existing) =>
+            existing.imageIndex === imgIdx &&
+            (existing.title.toLowerCase().includes(det.title.toLowerCase()) ||
+              (det.originalText && existing.description.includes(det.originalText)))
+        );
+        if (duplicateExists) continue;
+
+        ocrIssues.push({
+          ...det,
+          id: `ocr-det-${imgIdx}-${det.id}-${Math.random().toString(36).slice(2, 5)}`,
+          title: `[Photo ${imgIdx + 1} OCR] ${det.title}`,
+          description: `Inside ${imageAlt}: ${det.description}`,
+          startOffset: -1,
+          endOffset: -1,
+          lineNumber: 1,
+          autoApplicable: false,
+          ruleId: `ocr-deterministic-${det.ruleId}`,
+          sourceType: 'image-ocr',
+          imageIndex: imgIdx,
+          imageAlt,
+          ocrExtractedText: ocrText,
+        });
+      }
+    }
+
+    return {
+      success: true,
+      issues: ocrIssues,
+      extractedImages,
+      model: data.model,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      issues: [],
+      extractedImages: [],
+      error: err?.message || 'Failed to complete OCR cross-check',
+    };
+  }
 }

@@ -20,13 +20,22 @@ import {
   Minus,
 } from 'lucide-react';
 import { FloatingFixBox } from './FloatingFixBox';
-import { DocumentPhotoViewer, SavedPhotoPayload } from './DocumentPhotoViewer';
+import {
+  InlinePhotoFormatBar,
+  InlinePhotoOverlayBox,
+  InlinePhotoToolMode,
+  CropAspectPreset,
+  PhotoAdjustmentState,
+  PhotoAnnotation,
+  PhotoRectBox,
+  DEFAULT_PHOTO_ADJUSTMENTS,
+  renderTransformedPhotoToDataUrl,
+} from './InlinePhotoEditor';
 import { WordDocumentViewer, DocxInPlacePatchSignal, TargetRectBox } from './WordDocumentViewer';
 import {
   createStandardDocxPackage,
   downloadDocxFile,
   patchDocxArrayBuffer,
-  replaceDocxMediaImage,
 } from '../services/docxEngineService';
 
 export type WordViewMode = 'print-layout' | 'read-mode' | 'web-layout';
@@ -57,6 +66,12 @@ export interface DocumentPageViewProps {
   strictFormatting?: boolean;
   onToggleStrictFormatting?: () => void;
   compactHeader?: boolean;
+  onOcrCheckPhoto?: (imageInfo: {
+    imageIndex: number;
+    src: string;
+    alt: string;
+  }) => void;
+  isOcrScanning?: boolean;
 }
 
 export interface DocumentPageItem {
@@ -209,6 +224,8 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   filename = 'Document.docx',
   strictFormatting = true,
   onToggleStrictFormatting,
+  onOcrCheckPhoto,
+  isOcrScanning = false,
 }) => {
   const [viewMode, setViewMode] = useState<WordViewMode>('print-layout');
   const [paperSize, setPaperSize] = useState<'letter' | 'a4'>('letter');
@@ -238,10 +255,32 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   const [activePopoverIssue, setActivePopoverIssue] = useState<QAIssue | null>(null);
   const [targetRect, setTargetRect] = useState<TargetRectBox | null>(null);
 
-  // Photo viewer state
-  const [activePhoto, setActivePhoto] = useState<{ src: string; alt: string; caption?: string } | null>(null);
+  // In-pane photo editing state for non-DOCX / Markdown pages (no popup modal)
+  const [activePhoto, setActivePhoto] = useState<{
+    imgEl?: HTMLImageElement | null;
+    src: string;
+    alt: string;
+    caption?: string;
+    imageIndex: number;
+    widthPx: number;
+    heightPx: number;
+  } | null>(null);
+  const [photoOverlayRect, setPhotoOverlayRect] = useState<PhotoRectBox | null>(null);
+  const [photoToolMode, setPhotoToolMode] = useState<InlinePhotoToolMode>('resize');
+  const [lockPhotoAspect, setLockPhotoAspect] = useState<boolean>(true);
+  const [cropAspect, setCropAspect] = useState<CropAspectPreset>('free');
+  const [cropNorm, setCropNorm] = useState<{ x: number; y: number; w: number; h: number }>({
+    x: 0.08,
+    y: 0.08,
+    w: 0.84,
+    h: 0.84,
+  });
+  const [photoAnnotations, setPhotoAnnotations] = useState<PhotoAnnotation[]>([]);
+  const [photoAdjustments, setPhotoAdjustments] = useState<PhotoAdjustmentState>(DEFAULT_PHOTO_ADJUSTMENTS);
+  const [photoSizeOverrides, setPhotoSizeOverrides] = useState<Record<string, { width: number; height: number }>>({});
 
   const pageContainerRef = useRef<HTMLDivElement>(null);
+  const nonDocxStageRef = useRef<HTMLDivElement>(null);
   const inPageEditorRef = useRef<HTMLTextAreaElement>(null);
   const rulerScrollRef = useRef<HTMLDivElement>(null);
   const patchTokenRef = useRef<number>(1000);
@@ -250,6 +289,50 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   useEffect(() => {
     setEditedText(content);
   }, [content]);
+
+  const handleSelectNonDocxPhoto = (photo: {
+    src: string;
+    alt: string;
+    caption?: string;
+    imgEl?: HTMLImageElement | null;
+  }) => {
+    const stageEl = nonDocxStageRef.current;
+    let imageIndex = 0;
+    let widthPx = photoSizeOverrides[photo.src]?.width || 400;
+    let heightPx = photoSizeOverrides[photo.src]?.height || 300;
+    let overlayRect: PhotoRectBox | null = null;
+
+    if (photo.imgEl && stageEl) {
+      const allImgs = Array.from(stageEl.querySelectorAll<HTMLImageElement>('img'));
+      const foundIdx = allImgs.indexOf(photo.imgEl);
+      if (foundIdx >= 0) imageIndex = foundIdx;
+      const imgR = photo.imgEl.getBoundingClientRect();
+      const stR = stageEl.getBoundingClientRect();
+      const safeScale = Math.max(0.25, zoomLevel / 100);
+      widthPx = Math.max(24, Math.round(imgR.width / safeScale));
+      heightPx = Math.max(24, Math.round(imgR.height / safeScale));
+      overlayRect = {
+        left: (imgR.left - stR.left) / safeScale,
+        top: (imgR.top - stR.top) / safeScale,
+        width: imgR.width / safeScale,
+        height: imgR.height / safeScale,
+      };
+    }
+
+    setPhotoToolMode('resize');
+    setPhotoAnnotations([]);
+    setPhotoAdjustments(DEFAULT_PHOTO_ADJUSTMENTS);
+    setActivePhoto({
+      imgEl: photo.imgEl,
+      src: photo.src,
+      alt: photo.alt,
+      caption: photo.caption,
+      imageIndex,
+      widthPx,
+      heightPx,
+    });
+    setPhotoOverlayRect(overlayRect);
+  };
 
   const titleMatch = content.match(/^#\s+([^\n\r]+)/m);
   const docTitle = titleMatch ? titleMatch[1].trim() : 'Document Report';
@@ -305,6 +388,28 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   const scale = zoomLevel / 100;
   const effectiveDocWidth = isAuthenticDocxView ? docxNaturalWidth : paperDimensions.width;
   const scaledWidth = Math.round(effectiveDocWidth * scale);
+
+  // Keep in-pane photo overlay synced after zoom, image transform, or DOM re-render
+  useEffect(() => {
+    if (!activePhoto || isAuthenticDocxView) return;
+    const raf = requestAnimationFrame(() => {
+      const stageEl = nonDocxStageRef.current;
+      if (!stageEl) return;
+      const imgs = Array.from(stageEl.querySelectorAll<HTMLImageElement>('img'));
+      const targetImg = imgs[activePhoto.imageIndex] || activePhoto.imgEl;
+      if (!targetImg) return;
+      const imgR = targetImg.getBoundingClientRect();
+      const stR = stageEl.getBoundingClientRect();
+      const safeScale = Math.max(0.25, scale);
+      setPhotoOverlayRect({
+        left: (imgR.left - stR.left) / safeScale,
+        top: (imgR.top - stR.top) / safeScale,
+        width: imgR.width / safeScale,
+        height: imgR.height / safeScale,
+      });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activePhoto?.src, activePhoto?.imageIndex, activePhoto?.widthPx, activePhoto?.heightPx, scale, content, viewMode, isAuthenticDocxView]);
 
   const handlePageContainerScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (rulerScrollRef.current) {
@@ -405,6 +510,29 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
             });
           }
         }, 250);
+      } else if (typeof issue.imageIndex === 'number' && nonDocxStageRef.current) {
+        const imgs = Array.from(nonDocxStageRef.current.querySelectorAll<HTMLImageElement>('img')) as HTMLImageElement[];
+        const targetImg = imgs[issue.imageIndex];
+        if (targetImg) {
+          targetImg.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+          targetImg.classList.add('word-qa-jump-pulse');
+          setTimeout(() => targetImg.classList.remove('word-qa-jump-pulse'), 2200);
+          setTimeout(() => {
+            if (targetImg.isConnected) {
+              const rect = targetImg.getBoundingClientRect();
+              setTargetRect({
+                top: rect.top,
+                bottom: rect.bottom,
+                left: rect.left,
+                right: rect.right,
+                width: rect.width,
+                height: rect.height,
+              });
+            }
+          }, 260);
+        } else {
+          setTargetRect(null);
+        }
       } else if (targetPage) {
         const sheetEl = document.getElementById(`doc-word-sheet-${targetPage.pageNumber}`);
         sheetEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -863,6 +991,8 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
             isEditable={true}
             strictFormatting={strictFormatting}
             onToggleStrictFormatting={onToggleStrictFormatting}
+            onOcrCheckPhoto={onOcrCheckPhoto}
+            isOcrScanning={isOcrScanning}
             onPhotoEdited={(oldSrc, saved, nextBuffer) => {
               const escapedOld = oldSrc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
               const updatedContent = oldSrc
@@ -878,6 +1008,159 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
           />
         </div>
       ) : (
+        <div className="flex-1 flex flex-col overflow-hidden bg-[#ecebe9] relative">
+          {activePhoto && (
+            <InlinePhotoFormatBar
+              imageLabel={`Photo ${activePhoto.imageIndex + 1}`}
+              widthPx={activePhoto.widthPx}
+              heightPx={activePhoto.heightPx}
+              altText={activePhoto.alt}
+              lockAspect={lockPhotoAspect}
+              onToggleLockAspect={() => setLockPhotoAspect((p) => !p)}
+              onNumericResize={async (w, h) => {
+                if (activePhoto.imgEl) {
+                  activePhoto.imgEl.style.width = `${w}px`;
+                  activePhoto.imgEl.style.height = `${h}px`;
+                  activePhoto.imgEl.style.maxHeight = 'none';
+                }
+                setPhotoSizeOverrides((prev) => ({ ...prev, [activePhoto.src]: { width: w, height: h } }));
+                setActivePhoto((prev) => (prev ? { ...prev, widthPx: w, heightPx: h } : null));
+              }}
+              onAltChange={(nextAlt) => {
+                const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const updatedContent = content.replace(
+                  new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+                  `![${nextAlt}](${activePhoto.src})`
+                );
+                setActivePhoto((p) => (p ? { ...p, alt: nextAlt } : null));
+                if (updatedContent !== content) onChange(updatedContent);
+              }}
+              toolMode={photoToolMode}
+              onChangeToolMode={(mode) => {
+                setPhotoToolMode(mode);
+                if (mode === 'crop') setCropNorm({ x: 0.08, y: 0.08, w: 0.84, h: 0.84 });
+                else if (mode === 'resize') setPhotoAnnotations([]);
+              }}
+              cropAspect={cropAspect}
+              onChangeCropAspect={setCropAspect}
+              hasPendingCropOrAnnotations={photoToolMode === 'crop' || photoAnnotations.length > 0}
+              onApplyPendingOverlay={async () => {
+                const out = await renderTransformedPhotoToDataUrl({
+                  src: activePhoto.src,
+                  cropNorm: photoToolMode === 'crop' ? cropNorm : null,
+                  annotations: photoAnnotations,
+                });
+                setPhotoAnnotations([]);
+                setPhotoToolMode('resize');
+                const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const updatedContent = content.replace(
+                  new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+                  `![${activePhoto.alt}](${out.dataUrl})`
+                );
+                setActivePhoto((p) =>
+                  p ? { ...p, src: out.dataUrl, widthPx: Math.min(600, out.width), heightPx: Math.round(Math.min(600, out.width) * (out.height / Math.max(1, out.width))) } : null
+                );
+                if (updatedContent !== content) onChange(updatedContent);
+              }}
+              onCancelPendingOverlay={() => {
+                setPhotoAnnotations([]);
+                setPhotoToolMode('resize');
+              }}
+              onRotate={async (deg) => {
+                const out = await renderTransformedPhotoToDataUrl({
+                  src: activePhoto.src,
+                  rotationDeg: deg,
+                });
+                const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const updatedContent = content.replace(
+                  new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+                  `![${activePhoto.alt}](${out.dataUrl})`
+                );
+                setActivePhoto((p) => (p ? { ...p, src: out.dataUrl } : null));
+                if (updatedContent !== content) onChange(updatedContent);
+              }}
+              onFlip={async (axis) => {
+                const out = await renderTransformedPhotoToDataUrl({
+                  src: activePhoto.src,
+                  flipH: axis === 'h',
+                  flipV: axis === 'v',
+                });
+                const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const updatedContent = content.replace(
+                  new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+                  `![${activePhoto.alt}](${out.dataUrl})`
+                );
+                setActivePhoto((p) => (p ? { ...p, src: out.dataUrl } : null));
+                if (updatedContent !== content) onChange(updatedContent);
+              }}
+              adjustments={photoAdjustments}
+              onPreviewAdjustments={(next) => {
+                setPhotoAdjustments(next);
+                if (activePhoto.imgEl) {
+                  activePhoto.imgEl.style.filter = `brightness(${next.brightness}%) contrast(${next.contrast}%) saturate(${next.saturation}%) ${next.grayscale ? 'grayscale(100%)' : ''}`;
+                }
+              }}
+              onCommitAdjustments={async (next) => {
+                setPhotoAdjustments(DEFAULT_PHOTO_ADJUSTMENTS);
+                if (activePhoto.imgEl) activePhoto.imgEl.style.filter = 'none';
+                const out = await renderTransformedPhotoToDataUrl({
+                  src: activePhoto.src,
+                  adjustments: next,
+                });
+                const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const updatedContent = content.replace(
+                  new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+                  `![${activePhoto.alt}](${out.dataUrl})`
+                );
+                setActivePhoto((p) => (p ? { ...p, src: out.dataUrl } : null));
+                if (updatedContent !== content) onChange(updatedContent);
+              }}
+              onResetAdjustments={() => {
+                setPhotoAdjustments(DEFAULT_PHOTO_ADJUSTMENTS);
+                if (activePhoto.imgEl) activePhoto.imgEl.style.filter = 'none';
+              }}
+              onReplaceFile={(file) => {
+                const reader = new FileReader();
+                reader.onload = () => {
+                  if (typeof reader.result === 'string') {
+                    const nextUrl = reader.result;
+                    const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const updatedContent = content.replace(
+                      new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+                      `![${activePhoto.alt}](${nextUrl})`
+                    );
+                    setActivePhoto((p) => (p ? { ...p, src: nextUrl } : null));
+                    if (updatedContent !== content) onChange(updatedContent);
+                  }
+                };
+                reader.readAsDataURL(file);
+              }}
+              onDownloadPhoto={() => {
+                const a = document.createElement('a');
+                a.href = activePhoto.src;
+                a.download = `${(activePhoto.alt || 'photo').replace(/[^a-z0-9_-]+/gi, '_')}.png`;
+                a.click();
+              }}
+              onOcrCheckPhoto={
+                onOcrCheckPhoto
+                  ? () =>
+                      onOcrCheckPhoto({
+                        imageIndex: activePhoto.imageIndex,
+                        src: activePhoto.src,
+                        alt: activePhoto.alt,
+                      })
+                  : undefined
+              }
+              isOcrScanning={isOcrScanning}
+              onClose={() => {
+                if (activePhoto.imgEl) activePhoto.imgEl.style.filter = 'none';
+                setActivePhoto(null);
+                setPhotoOverlayRect(null);
+                setPhotoAnnotations([]);
+                setPhotoToolMode('resize');
+              }}
+            />
+          )}
         <div
           ref={pageContainerRef}
           onScroll={handlePageContainerScroll}
@@ -888,13 +1171,18 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
               setTargetRect(null);
               onSelectIssue(null);
             }
+            if (activePhoto) {
+              setActivePhoto(null);
+              setPhotoOverlayRect(null);
+            }
           }}
         >
           <div style={{ minWidth: `${scaledWidth + 48}px` }} className="w-full min-h-full flex flex-col items-center pb-20">
             <div style={{ width: `${scaledWidth}px`, minWidth: `${scaledWidth}px` }} className="flex flex-col items-center relative">
               <div
+                ref={nonDocxStageRef}
                 style={{ transform: `scale(${scale})`, transformOrigin: 'top left', width: `${paperDimensions.width}px` }}
-                className="transition-transform duration-150 flex flex-col items-center"
+                className="transition-transform duration-150 flex flex-col items-center relative"
               >
                 {viewMode === 'read-mode' ? (
                   <div className="space-y-6 max-w-6xl w-full">
@@ -955,7 +1243,8 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
                                     setActivePopoverIssue(issue);
                                     setTargetRect(rect);
                                   }}
-                                  onPhotoClick={(photo) => setActivePhoto(photo)}
+                                  onPhotoClick={handleSelectNonDocxPhoto}
+                                  photoSizeOverrides={photoSizeOverrides}
                                 />
                               </div>
                               <div className="border-t border-slate-200 pt-2.5 mt-8 flex items-center justify-between text-[11px] text-slate-500">
@@ -998,7 +1287,8 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
                           setActivePopoverIssue(issue);
                           setTargetRect(rect);
                         }}
-                        onPhotoClick={(photo) => setActivePhoto(photo)}
+                        onPhotoClick={handleSelectNonDocxPhoto}
+                        photoSizeOverrides={photoSizeOverrides}
                       />
                     </div>
                     {effectiveFooter && (
@@ -1075,7 +1365,8 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
                                     setActivePopoverIssue(issue);
                                     setTargetRect(rect);
                                   }}
-                                  onPhotoClick={(photo) => setActivePhoto(photo)}
+                                  onPhotoClick={handleSelectNonDocxPhoto}
+                                  photoSizeOverrides={photoSizeOverrides}
                                 />
                               )}
                             </div>
@@ -1107,9 +1398,43 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
                     })}
                   </div>
                 )}
+                {activePhoto && photoOverlayRect && (
+                  <InlinePhotoOverlayBox
+                    rect={photoOverlayRect}
+                    zoomScale={scale}
+                    lockAspect={lockPhotoAspect}
+                    toolMode={photoToolMode}
+                    cropAspect={cropAspect}
+                    cropNorm={cropNorm}
+                    onCropNormChange={setCropNorm}
+                    annotations={photoAnnotations}
+                    onAddAnnotation={(ann) => setPhotoAnnotations((p) => [...p, ann])}
+                    onLiveResize={(nextW, nextH) => {
+                      if (activePhoto.imgEl && nonDocxStageRef.current) {
+                        activePhoto.imgEl.style.width = `${nextW}px`;
+                        activePhoto.imgEl.style.height = `${nextH}px`;
+                        activePhoto.imgEl.style.maxHeight = 'none';
+                        const imgR = activePhoto.imgEl.getBoundingClientRect();
+                        const stR = nonDocxStageRef.current.getBoundingClientRect();
+                        setPhotoOverlayRect({
+                          left: (imgR.left - stR.left) / Math.max(0.25, scale),
+                          top: (imgR.top - stR.top) / Math.max(0.25, scale),
+                          width: imgR.width / Math.max(0.25, scale),
+                          height: imgR.height / Math.max(0.25, scale),
+                        });
+                      }
+                      setActivePhoto((prev) => (prev ? { ...prev, widthPx: nextW, heightPx: nextH } : null));
+                    }}
+                    onCommitResize={(finalW, finalH) => {
+                      setPhotoSizeOverrides((prev) => ({ ...prev, [activePhoto.src]: { width: finalW, height: finalH } }));
+                      setActivePhoto((prev) => (prev ? { ...prev, widthPx: finalW, heightPx: finalH } : null));
+                    }}
+                  />
+                )}
               </div>
             </div>
           </div>
+        </div>
         </div>
       )}
 
@@ -1133,47 +1458,6 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
             onSelectIssue(null);
           }}
           onJumpToEditor={onJumpToEditor ? () => onJumpToEditor(activePopoverIssue) : undefined}
-        />
-      )}
-
-      {activePhoto && (
-        <DocumentPhotoViewer
-          isOpen={!!activePhoto}
-          src={activePhoto.src}
-          alt={activePhoto.alt}
-          caption={activePhoto.caption}
-          onSavePhoto={async (saved: SavedPhotoPayload) => {
-            const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            let updatedContent = content.replace(
-              new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
-              `![${saved.alt}](${saved.dataUrl})`
-            );
-            if (updatedContent === content && activePhoto.alt) {
-              const escapedAlt = activePhoto.alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              updatedContent = content.replace(
-                new RegExp(`!\\[${escapedAlt}\\]\\([^)]*\\)`),
-                `![${saved.alt}](${saved.dataUrl})`
-              );
-            }
-            let nextBuffer = docxBuffer || null;
-            if (docxBuffer) {
-              const res = await replaceDocxMediaImage(docxBuffer, {
-                imgSrc: activePhoto.src,
-                newImageDataUrl: saved.dataUrl,
-                newWidthPx: saved.width,
-                newHeightPx: saved.height,
-                newAltText: saved.alt,
-              });
-              nextBuffer = res.buffer;
-            }
-            if (onSnapshotUpdate) {
-              onSnapshotUpdate(updatedContent, nextBuffer);
-            } else {
-              if (nextBuffer && onDocxBufferChange) onDocxBufferChange(nextBuffer);
-              onChange(updatedContent);
-            }
-          }}
-          onClose={() => setActivePhoto(null)}
         />
       )}
 
@@ -1237,6 +1521,7 @@ function RenderDocumentPageStructure({
   fontSize = 11,
   onSelectIssue,
   onPhotoClick,
+  photoSizeOverrides = {},
 }: {
   content: string;
   pageBaseOffset?: number;
@@ -1245,7 +1530,13 @@ function RenderDocumentPageStructure({
   fontFamily?: string;
   fontSize?: number;
   onSelectIssue: (issue: QAIssue, rect: TargetRectBox) => void;
-  onPhotoClick: (photo: { src: string; alt: string; caption?: string }) => void;
+  onPhotoClick: (photo: {
+    src: string;
+    alt: string;
+    caption?: string;
+    imgEl?: HTMLImageElement | null;
+  }) => void;
+  photoSizeOverrides?: Record<string, { width: number; height: number }>;
 }) {
   const lines = content.split('\n');
   const elements: React.ReactNode[] = [];
@@ -1263,19 +1554,26 @@ function RenderDocumentPageStructure({
     if (imgMatch) {
       const alt = imgMatch[1] || 'Document Image';
       const src = imgMatch[2];
+      const overrideSize = photoSizeOverrides[src];
 
       elements.push(
         <div
           key={`img-plate-${i}`}
           className="group relative my-5 p-3 bg-slate-50 border border-slate-200 rounded text-center cursor-pointer hover:border-blue-400 transition"
-          onClick={() => onPhotoClick({ src, alt })}
-          title="Click to crop, rotate, adjust, redact, or replace photograph"
+          onClick={(e) => {
+            e.stopPropagation();
+            const imgNode = e.currentTarget.querySelector('img');
+            onPhotoClick({ src, alt, imgEl: imgNode });
+          }}
+          title="Click to resize, crop, rotate, adjust, redact, or OCR-check directly inside the page"
         >
-          <span className="opacity-0 group-hover:opacity-100 transition-opacity absolute top-4 right-4 px-2 py-1 bg-slate-900/90 text-white text-[11px] font-medium rounded shadow flex items-center gap-1">
-            <ImageIcon className="w-3 h-3" />
-            <span>Edit Photo</span>
-          </span>
-          <img src={src} alt={alt} className="max-h-[340px] max-w-full object-contain rounded mx-auto" loading="lazy" />
+          <img
+            src={src}
+            alt={alt}
+            style={overrideSize ? { width: `${overrideSize.width}px`, height: `${overrideSize.height}px`, maxHeight: 'none' } : undefined}
+            className={`${overrideSize ? '' : 'max-h-[340px] max-w-full object-contain'} rounded mx-auto`}
+            loading="lazy"
+          />
           <div className="mt-2 flex items-center justify-center gap-1.5 text-xs text-slate-600">
             <ImageIcon className="w-3.5 h-3.5 text-blue-600" />
             <span>{alt}</span>

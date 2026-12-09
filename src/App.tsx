@@ -73,6 +73,8 @@ import { CheckCircle2, Loader2 } from 'lucide-react';
 import { 
   checkAIServerStatus, 
   runAIExtendedAudit, 
+  collectDocumentImagesForOcr,
+  runImageOcrCrossCheck,
   AIServiceStatus 
 } from './services/aiAuditService';
 
@@ -178,10 +180,12 @@ export default function App() {
   // Track whether initial mount has loaded draft
   const initialMounted = useRef(false);
 
-  // AI Extended Audit State
+  // AI Extended Audit & Photo OCR State
   const [isAiScanning, setIsAiScanning] = useState<boolean>(false);
+  const [isOcrScanning, setIsOcrScanning] = useState<boolean>(false);
   const [aiStatus, setAiStatus] = useState<AIServiceStatus | null>(null);
   const [aiIssues, setAiIssues] = useState<QAIssue[]>([]);
+  const [ocrIssues, setOcrIssues] = useState<QAIssue[]>([]);
   const [loadingPercent, setLoadingPercent] = useState<number | null>(null);
 
   // Check AI backend capabilities on mount
@@ -234,16 +238,19 @@ export default function App() {
     };
   }, [debouncedContent, ruleConfig]);
 
-  // Combine offline deterministic issues with online AI findings
+  // Combine offline deterministic issues with online AI & Photo OCR findings
   const combinedIssues = useMemo(() => {
-    if (aiIssues.length === 0) return qaResult.issues;
     const flaggedTexts = new Set(qaResult.issues.map((i) => i.originalText.trim().toLowerCase()));
     const nonDuplicatedAi = aiIssues.filter((ai) => {
       if (!ai.originalText) return false;
       return !flaggedTexts.has(ai.originalText.trim().toLowerCase()) && debouncedContent.includes(ai.originalText);
     });
-    return [...qaResult.issues, ...nonDuplicatedAi];
-  }, [qaResult.issues, aiIssues, debouncedContent]);
+    const nonDuplicatedOcr = ocrIssues.filter((ocr) => {
+      if (ocr.startOffset < 0) return true;
+      return debouncedContent.includes(ocr.originalText);
+    });
+    return [...qaResult.issues, ...nonDuplicatedAi, ...nonDuplicatedOcr];
+  }, [qaResult.issues, aiIssues, ocrIssues, debouncedContent]);
 
   const issues = combinedIssues;
   const stats = qaResult.stats;
@@ -266,6 +273,79 @@ export default function App() {
       showToast(`AI Scan error: ${err.message}`);
     } finally {
       setIsAiScanning(false);
+    }
+  };
+
+  // Explicit jump-to-phrase or jump-to-photo handler
+  const handleJumpToIssue = useCallback((id: string | null) => {
+    setSelectedIssueId(id);
+    if (id) {
+      setJumpRequestToken((t) => t + 1);
+      setActiveMobileTab('editor');
+    }
+  }, []);
+
+  // Handler for OCR extraction & calculation/text cross-checking across document photographs
+  const handleTriggerPhotoOcrScan = async (singleImage?: {
+    imageIndex: number;
+    src: string;
+    alt: string;
+  }) => {
+    if (isOcrScanning) return;
+    setIsOcrScanning(true);
+    showToast(
+      singleImage
+        ? `Running OCR cross-check on Photo ${singleImage.imageIndex + 1}...`
+        : 'Scanning document photographs with OCR...'
+    );
+
+    try {
+      const rootEl =
+        typeof document !== 'undefined'
+          ? (document.querySelector('.word-docx-preview-root') as HTMLElement | null)
+          : null;
+      const payloads = await collectDocumentImagesForOcr({
+        docxBuffer,
+        markdownContent: content,
+        rootContainer: rootEl,
+        singleImage,
+      });
+
+      if (payloads.length === 0) {
+        showToast('No photographs found in this document to OCR-check.');
+        return;
+      }
+
+      const res = await runImageOcrCrossCheck(content, payloads, filename);
+      if (!res.success) {
+        showToast(res.error || 'Could not complete photograph OCR cross-check.');
+        return;
+      }
+
+      if (singleImage) {
+        setOcrIssues((prev) => [
+          ...prev.filter((iss) => iss.imageIndex !== singleImage.imageIndex),
+          ...res.issues,
+        ]);
+      } else {
+        setOcrIssues(res.issues);
+      }
+
+      if (res.issues.length > 0) {
+        handleJumpToIssue(res.issues[0].id);
+        showToast(`Photo OCR found ${res.issues.length} discrepancy/calculation item(s).`);
+      } else {
+        const readableCount = res.extractedImages.filter((e) => (e.extractedText || '').trim().length > 0).length;
+        showToast(
+          readableCount > 0
+            ? `Photo OCR verified ${readableCount} photograph(s) — all figures & text match the document.`
+            : `Scanned ${payloads.length} photograph(s) — no text or calculation mismatches detected.`
+        );
+      }
+    } catch (err: any) {
+      showToast(`Photo OCR error: ${err?.message || 'Unexpected error'}`);
+    } finally {
+      setIsOcrScanning(false);
     }
   };
 
@@ -298,14 +378,7 @@ export default function App() {
     [updateSnapshotWithHistory, docxBuffer]
   );
 
-  // Explicit jump-to-phrase handler (always triggers scroll & pulse even if same issue is clicked twice)
-  const handleJumpToIssue = useCallback((id: string | null) => {
-    setSelectedIssueId(id);
-    if (id) {
-      setJumpRequestToken((t) => t + 1);
-      setActiveMobileTab('editor');
-    }
-  }, []);
+
 
   // Desktop draggable resizer for QA sidebar width
   useEffect(() => {
@@ -507,6 +580,8 @@ export default function App() {
     setHistory([{ content: sample.content, docxBuffer: null }]);
     setHistoryIndex(0);
     setSelectedIssueId(null);
+    setAiIssues([]);
+    setOcrIssues([]);
     setSessionResolvedCount(0);
     setSessionBaselineTotal(0);
 
@@ -550,6 +625,8 @@ export default function App() {
     setHistory([{ content: file.content, docxBuffer: null }]);
     setHistoryIndex(0);
     setSelectedIssueId(null);
+    setAiIssues([]);
+    setOcrIssues([]);
     setSessionResolvedCount(file.resolvedCount || 0);
     setSessionBaselineTotal(file.issuesCount || 0);
 
@@ -586,6 +663,8 @@ export default function App() {
     setHistory([{ content: file.content, docxBuffer: null }]);
     setHistoryIndex(0);
     setSelectedIssueId(null);
+    setAiIssues([]);
+    setOcrIssues([]);
     // Reset resolution counters for a fresh audit pass
     setSessionResolvedCount(0);
     setSessionBaselineTotal(0);
@@ -666,6 +745,8 @@ export default function App() {
       setHistoryIndex(0);
       setFilename(result.filename);
       setSelectedIssueId(null);
+      setAiIssues([]);
+      setOcrIssues([]);
       setSessionResolvedCount(0);
       setSessionBaselineTotal(0);
 
@@ -934,6 +1015,8 @@ export default function App() {
       onSelectIssue={handleJumpToIssue}
       onTriggerAiScan={handleTriggerAiScan}
       isAiScanning={isAiScanning}
+      onTriggerOcrScan={() => handleTriggerPhotoOcrScan()}
+      isOcrScanning={isOcrScanning}
       onAddCustomDictionaryTerm={handleAddCustomDictionaryTerm}
     />
   );
@@ -975,7 +1058,7 @@ export default function App() {
         autoSaveTimestamp={autoSaveTimestamp}
         onTriggerAiScan={handleTriggerAiScan}
         isAiScanning={isAiScanning}
-        aiAvailable={aiStatus?.available ?? true}
+        aiAvailable={aiStatus?.aiAvailable ?? true}
         onOpenExportPreview={() => setExportModalOpen(true)}
         onOpenAddinModal={() => setAddinModalOpen(true)}
         onOpenGitHubModal={() => setGithubModalOpen(true)}
@@ -1021,6 +1104,8 @@ export default function App() {
             isFullscreen={isFullscreen}
             onToggleFullscreen={() => setIsFullscreen((prev) => !prev)}
             fullscreenIssuesDrawer={qaSidebarElement}
+            onOcrCheckPhoto={(imgInfo) => handleTriggerPhotoOcrScan(imgInfo)}
+            isOcrScanning={isOcrScanning}
           />
         </div>
 

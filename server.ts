@@ -58,7 +58,7 @@ function sleep(ms: number): Promise<void> {
  */
 async function callGeminiWithResilience(
   ai: GoogleGenAI,
-  options: { contents: string; config?: any }
+  options: { contents: string | Array<any>; config?: any }
 ): Promise<{ text: string; modelUsed: string }> {
   let lastError: any = null;
 
@@ -532,6 +532,181 @@ Produce an Executive Audit Brief in JSON with the following structure:
         : (error.message || 'Failed to generate AI executive summary');
 
       res.status(statusCode).json({ 
+        error: userMessage,
+        isHighDemand,
+      });
+    }
+  });
+
+  // POST /api/ai/ocr-cross-check - Multimodal Image OCR + Document Cross-Checking
+  app.post('/api/ai/ocr-cross-check', async (req, res) => {
+    try {
+      const { documentText, filename, images } = req.body;
+      if (!Array.isArray(images) || images.length === 0) {
+        return res.status(400).json({ error: 'At least one photograph is required for OCR verification' });
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({
+          error: 'OCR AI service unavailable — GEMINI_API_KEY secret is not configured.',
+          aiAvailable: false,
+        });
+      }
+
+      const safeDocText = typeof documentText === 'string' ? documentText : '';
+      const validImages = images
+        .filter((img: any) => img && typeof img.base64Data === 'string' && img.base64Data.length > 20)
+        .slice(0, 10);
+
+      if (validImages.length === 0) {
+        return res.status(400).json({ error: 'No valid decodable image payloads provided' });
+      }
+
+      const ai = getAIClient();
+
+      const parts: Array<any> = [
+        {
+          text: `You are a Forensic Document Auditor and OCR Verification Specialist.
+You are given ${validImages.length} photograph(s)/scan(s) from "${filename || 'Document'}" along with the document's body text.
+
+TASKS:
+1. For each photograph [Image #index], extract all visible text, numbers, table figures, invoice/receipt line items, formulas, labels, dates, serial/policy/VIN/meter IDs, and totals accurately in "extractedImages".
+2. Verify internal calculations inside each image (e.g., line-item sums, subtotal + tax = total, quantity × rate, percentages, differences).
+3. Cross-check every number, calculation total, date, measurement, name, and reference ID found inside the photographs against the document's prose and tables below.
+4. Report any contradictions, calculation mismatches, date discrepancies, wrong reference IDs, or text errors in "findings". Do NOT invent mismatches if the photograph matches the document or has no readable text.
+
+DOCUMENT TEXT CONTEXT:
+"""
+${safeDocText.slice(0, 22000)}
+"""`,
+        },
+      ];
+
+      for (const img of validImages) {
+        const idx = typeof img.imageIndex === 'number' ? img.imageIndex : 0;
+        const mimeType = typeof img.mimeType === 'string' && img.mimeType.startsWith('image/') ? img.mimeType : 'image/png';
+        parts.push({
+          text: `[Image #${idx}${img.alt ? ` — Caption/Alt: "${String(img.alt).slice(0, 120)}"` : ''}]`,
+        });
+        parts.push({
+          inlineData: {
+            mimeType,
+            data: img.base64Data,
+          },
+        });
+      }
+
+      const result = await callGeminiWithResilience(ai, {
+        contents: parts,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              extractedImages: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    imageIndex: { type: Type.NUMBER },
+                    summary: { type: Type.STRING },
+                    extractedText: { type: Type.STRING },
+                    detectedNumbers: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    calculationsFound: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                  required: ['imageIndex', 'summary', 'extractedText'],
+                },
+              },
+              findings: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    imageIndex: { type: Type.NUMBER },
+                    severity: { type: Type.STRING },
+                    conflictType: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                    imageSnippet: { type: Type.STRING },
+                    matchedDocumentText: { type: Type.STRING },
+                    suggestedFix: { type: Type.STRING },
+                  },
+                  required: ['imageIndex', 'severity', 'conflictType', 'title', 'description', 'imageSnippet'],
+                },
+              },
+            },
+            required: ['extractedImages', 'findings'],
+          },
+        },
+      });
+
+      const rawText = result.text || '{}';
+      let parsed: any = {};
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        const cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+        parsed = JSON.parse(cleaned);
+      }
+
+      const extractedImages = Array.isArray(parsed.extractedImages) ? parsed.extractedImages : [];
+      const rawFindings = Array.isArray(parsed.findings) ? parsed.findings : [];
+      const allowedSeverities = new Set(['critical', 'warning', 'suggestion']);
+
+      const findings = rawFindings.map((item: any, idx: number) => {
+        const matchedRaw = String(item.matchedDocumentText || '').trim();
+        let startOffset = -1;
+        let endOffset = -1;
+        let matchedSlice = matchedRaw;
+
+        if (matchedRaw && safeDocText) {
+          startOffset = safeDocText.indexOf(matchedRaw);
+          if (startOffset === -1) {
+            const lowerIdx = safeDocText.toLowerCase().indexOf(matchedRaw.toLowerCase());
+            if (lowerIdx !== -1) {
+              startOffset = lowerIdx;
+              matchedSlice = safeDocText.slice(lowerIdx, lowerIdx + matchedRaw.length);
+            }
+          }
+          if (startOffset !== -1) {
+            endOffset = startOffset + matchedSlice.length;
+          }
+        }
+
+        const lineNumber =
+          startOffset >= 0 ? (safeDocText.slice(0, startOffset).match(/\n/g) || []).length + 1 : 1;
+
+        return {
+          id: `ocr-ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          imageIndex: typeof item.imageIndex === 'number' ? item.imageIndex : 0,
+          severity: allowedSeverities.has(item.severity) ? item.severity : 'warning',
+          conflictType: String(item.conflictType || 'cross-check-mismatch'),
+          title: String(item.title || 'Photo OCR Discrepancy').slice(0, 90),
+          description: String(item.description || ''),
+          imageSnippet: String(item.imageSnippet || ''),
+          matchedDocumentText: startOffset >= 0 ? matchedSlice : '',
+          suggestedFix: String(item.suggestedFix || ''),
+          startOffset,
+          endOffset,
+          lineNumber,
+        };
+      });
+
+      res.json({
+        success: true,
+        extractedImages,
+        findings,
+        model: result.modelUsed,
+      });
+    } catch (error: any) {
+      console.error('Gemini OCR Cross-Check API error:', error);
+      const isHighDemand = isHighDemandOrTransientError(error);
+      const statusCode = isHighDemand ? 503 : 500;
+      const userMessage = isHighDemand
+        ? 'OCR AI service is experiencing high demand. Please try again in a moment.'
+        : (error.message || 'Failed to run OCR cross-check');
+
+      res.status(statusCode).json({
         error: userMessage,
         isHighDemand,
       });

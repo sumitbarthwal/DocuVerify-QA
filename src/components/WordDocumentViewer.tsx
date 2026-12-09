@@ -2,11 +2,24 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { QAIssue } from '../types';
 import {
   renderDocxInContainer,
+  repairDocxRenderedImages,
   syncParagraphEditsInDocx,
   findDocxMediaByImageSrc,
   replaceDocxMediaImage,
+  resizeDocxMediaImage,
 } from '../services/docxEngineService';
-import { DocumentPhotoViewer, SavedPhotoPayload } from './DocumentPhotoViewer';
+import {
+  InlinePhotoFormatBar,
+  InlinePhotoOverlayBox,
+  InlinePhotoToolMode,
+  CropAspectPreset,
+  PhotoAdjustmentState,
+  PhotoAnnotation,
+  PhotoRectBox,
+  SavedPhotoPayload,
+  DEFAULT_PHOTO_ADJUSTMENTS,
+  renderTransformedPhotoToDataUrl,
+} from './InlinePhotoEditor';
 import {
   FileText,
   Loader2,
@@ -23,7 +36,6 @@ import {
   AlignRight,
   List,
   ListOrdered,
-  Image as ImageIcon,
 } from 'lucide-react';
 
 export interface DocxInPlacePatchSignal {
@@ -68,6 +80,12 @@ interface WordDocumentViewerProps {
     updatedBuffer: ArrayBuffer,
     imageIndex: number
   ) => void;
+  onOcrCheckPhoto?: (imageInfo: {
+    imageIndex: number;
+    src: string;
+    alt: string;
+  }) => void;
+  isOcrScanning?: boolean;
 }
 
 /**
@@ -238,29 +256,45 @@ export function WordDocumentViewer({
   strictFormatting = true,
   onToggleStrictFormatting,
   onPhotoEdited,
+  onOcrCheckPhoto,
+  isOcrScanning = false,
 }: WordDocumentViewerProps) {
   const rootWrapperRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const scaledStageRef = useRef<HTMLDivElement>(null);
   const scrollWrapperRef = useRef<HTMLDivElement>(null);
   const [isRendering, setIsRendering] = useState<boolean>(false);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [pageCount, setPageCount] = useState<number>(1);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [naturalPageWidth, setNaturalPageWidth] = useState<number>(816);
+  const [naturalStageHeight, setNaturalStageHeight] = useState<number>(0);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
-  const [hoveredPhoto, setHoveredPhoto] = useState<{
-    imgEl: HTMLImageElement;
-    top: number;
-    left: number;
-  } | null>(null);
-  const [activePhoto, setActivePhoto] = useState<{
+
+  // In-pane photo selection & editing state (no popup modal)
+  const [selectedPhoto, setSelectedPhoto] = useState<{
     imgEl: HTMLImageElement;
     src: string;
     alt: string;
     imageIndex: number;
     mediaPath?: string;
     preferredMime: 'image/jpeg' | 'image/png';
+    widthPx: number;
+    heightPx: number;
+    history: Array<{ src: string; widthPx: number; heightPx: number; alt: string }>;
   } | null>(null);
+  const [photoOverlayRect, setPhotoOverlayRect] = useState<PhotoRectBox | null>(null);
+  const [photoToolMode, setPhotoToolMode] = useState<InlinePhotoToolMode>('resize');
+  const [lockPhotoAspect, setLockPhotoAspect] = useState<boolean>(true);
+  const [cropAspect, setCropAspect] = useState<CropAspectPreset>('free');
+  const [cropNorm, setCropNorm] = useState<{ x: number; y: number; w: number; h: number }>({
+    x: 0.08,
+    y: 0.08,
+    w: 0.84,
+    h: 0.84,
+  });
+  const [photoAnnotations, setPhotoAnnotations] = useState<PhotoAnnotation[]>([]);
+  const [photoAdjustments, setPhotoAdjustments] = useState<PhotoAdjustmentState>(DEFAULT_PHOTO_ADJUSTMENTS);
 
   const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingCooldownRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -448,6 +482,15 @@ export function WordDocumentViewer({
         article.style.cursor = isEditable ? 'text' : 'default';
         article.removeEventListener('input', handleDocumentInput);
         article.addEventListener('input', handleDocumentInput);
+        // Strictly preserve Word styling on paste when Strict Format Lock is enabled
+        article.onpaste = (ev: ClipboardEvent) => {
+          if (!strictFormatting) return;
+          const plain = ev.clipboardData?.getData('text/plain');
+          if (plain !== undefined) {
+            ev.preventDefault();
+            document.execCommand('insertText', false, plain);
+          }
+        };
       }
 
       const header = section.querySelector('header') as HTMLElement | null;
@@ -471,49 +514,176 @@ export function WordDocumentViewer({
     }
 
     snapshotEditableBlocks(root);
-  }, [isEditable, handleDocumentInput, onNaturalWidthDetected]);
+  }, [isEditable, strictFormatting, handleDocumentInput, onNaturalWidthDetected]);
 
-  const openPhotoEditorForImg = useCallback(async (imgEl: HTMLImageElement) => {
-    const root = containerRef.current;
-    if (!root) return;
-    const allImgs = Array.from<HTMLImageElement>(root.querySelectorAll<HTMLImageElement>('section.docx img'));
-    const imageIndex = Math.max(0, allImgs.indexOf(imgEl));
-    const currentSrc = imgEl.getAttribute('src') || imgEl.src;
-    const alt = imgEl.getAttribute('alt') || imgEl.getAttribute('title') || `Document Photo ${imageIndex + 1}`;
-
-    let mediaPath: string | undefined;
-    let preferredMime: 'image/jpeg' | 'image/png' = 'image/png';
-    if (latestBufferRef.current && currentSrc) {
-      const match = await findDocxMediaByImageSrc(latestBufferRef.current, currentSrc, imageIndex);
-      if (match) {
-        mediaPath = match.mediaPath;
-        preferredMime = match.mimeType;
-      }
-    }
-
-    setHoveredPhoto(null);
-    setActivePhoto({
-      imgEl,
-      src: currentSrc,
-      alt,
-      imageIndex,
-      mediaPath,
-      preferredMime,
+  // Measure scaled stage natural height for exact zoom scroll bounds
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      setNaturalStageHeight(el.offsetHeight);
     });
-  }, []);
+    ro.observe(el);
+    setNaturalStageHeight(el.offsetHeight);
+    return () => ro.disconnect();
+  }, [isRendering, docxBuffer]);
 
-  const handleSaveEditedPhoto = useCallback(
-    async (saved: SavedPhotoPayload) => {
-      if (!activePhoto) return;
-      const { imgEl, src: oldSrc, imageIndex, mediaPath } = activePhoto;
+  // Keep inline photo selection box synchronized with live <img> position
+  const syncPhotoOverlayBox = useCallback(
+    (imgEl: HTMLImageElement | null) => {
+      if (!imgEl || !imgEl.isConnected || !scaledStageRef.current) {
+        setPhotoOverlayRect(null);
+        return;
+      }
+      const scale = Math.max(0.25, zoomLevel / 100);
+      const imgRect = imgEl.getBoundingClientRect();
+      const stageRect = scaledStageRef.current.getBoundingClientRect();
+      setPhotoOverlayRect({
+        left: (imgRect.left - stageRect.left) / scale,
+        top: (imgRect.top - stageRect.top) / scale,
+        width: Math.max(24, imgRect.width / scale),
+        height: Math.max(24, imgRect.height / scale),
+      });
+    },
+    [zoomLevel]
+  );
 
+  useEffect(() => {
+    if (!selectedPhoto) {
+      setPhotoOverlayRect(null);
+      return;
+    }
+    syncPhotoOverlayBox(selectedPhoto.imgEl);
+    const onWinResize = () => syncPhotoOverlayBox(selectedPhoto.imgEl);
+    window.addEventListener('resize', onWinResize);
+    return () => window.removeEventListener('resize', onWinResize);
+  }, [selectedPhoto, zoomLevel, syncPhotoOverlayBox]);
+
+  const selectPhotoInPane = useCallback(
+    async (imgEl: HTMLImageElement) => {
+      const root = containerRef.current;
+      if (!root) return;
+      const allImgs = Array.from<HTMLImageElement>(root.querySelectorAll<HTMLImageElement>('section.docx img'));
+      const imageIndex = Math.max(0, allImgs.indexOf(imgEl));
+      const currentSrc = imgEl.getAttribute('src') || imgEl.src;
+      const alt = imgEl.getAttribute('alt') || imgEl.getAttribute('title') || `Photo ${imageIndex + 1}`;
+
+      const scale = Math.max(0.25, zoomLevel / 100);
+      const rect = imgEl.getBoundingClientRect();
+      const widthPx = Math.max(24, Math.round(rect.width / scale) || imgEl.naturalWidth || 320);
+      const heightPx = Math.max(24, Math.round(rect.height / scale) || imgEl.naturalHeight || 240);
+
+      let mediaPath: string | undefined;
+      let preferredMime: 'image/jpeg' | 'image/png' = 'image/png';
+      if (latestBufferRef.current && currentSrc) {
+        const match = await findDocxMediaByImageSrc(latestBufferRef.current, currentSrc, imageIndex);
+        if (match) {
+          mediaPath = match.mediaPath;
+          preferredMime = match.mimeType;
+        }
+      }
+
+      setPhotoToolMode('resize');
+      setPhotoAnnotations([]);
+      setPhotoAdjustments(DEFAULT_PHOTO_ADJUSTMENTS);
+      setCropNorm({ x: 0.08, y: 0.08, w: 0.84, h: 0.84 });
+      setSelectedPhoto({
+        imgEl,
+        src: currentSrc,
+        alt,
+        imageIndex,
+        mediaPath,
+        preferredMime,
+        widthPx,
+        heightPx,
+        history: [{ src: currentSrc, widthPx, heightPx, alt }],
+      });
+      syncPhotoOverlayBox(imgEl);
+    },
+    [zoomLevel, syncPhotoOverlayBox]
+  );
+
+  // Apply live cursor resize to DOM <img> immediately (60fps feedback)
+  const applyLivePhotoSizeToDom = useCallback(
+    (imgEl: HTMLImageElement, nextW: number, nextH: number) => {
+      imgEl.style.width = `${nextW}px`;
+      imgEl.style.height = `${nextH}px`;
+      imgEl.style.maxWidth = '100%';
+      imgEl.style.objectFit = 'contain';
+      imgEl.setAttribute('width', String(nextW));
+      imgEl.setAttribute('height', String(nextH));
+      syncPhotoOverlayBox(imgEl);
+    },
+    [syncPhotoOverlayBox]
+  );
+
+  // Commit manual resize to DOCX OpenXML (<wp:extent>, <a:ext>, VML shape)
+  const handleCommitPhotoResize = useCallback(
+    async (finalW: number, finalH: number) => {
+      if (!selectedPhoto) return;
+      const { imgEl, src, alt, imageIndex, mediaPath } = selectedPhoto;
+      applyLivePhotoSizeToDom(imgEl, finalW, finalH);
       setSaveStatus('saving');
 
-      // Update live rendered DOM image immediately without losing scroll position
-      imgEl.src = saved.dataUrl;
-      imgEl.alt = saved.alt;
-      imgEl.style.height = 'auto';
-      imgEl.style.objectFit = 'contain';
+      let nextBuffer = latestBufferRef.current;
+      if (latestBufferRef.current) {
+        const res = await resizeDocxMediaImage(latestBufferRef.current, {
+          mediaPath,
+          imgSrc: src,
+          imageIndex,
+          targetWidthPx: finalW,
+          targetHeightPx: finalH,
+          newAltText: alt,
+        });
+        if (res.buffer !== latestBufferRef.current) {
+          skipRenderBuffersRef.current.add(res.buffer);
+          latestBufferRef.current = res.buffer;
+          nextBuffer = res.buffer;
+        }
+      }
+
+      setSelectedPhoto((prev) =>
+        prev
+          ? {
+              ...prev,
+              widthPx: finalW,
+              heightPx: finalH,
+              history: [...prev.history, { src: prev.src, widthPx: finalW, heightPx: finalH, alt: prev.alt }],
+            }
+          : null
+      );
+
+      if (nextBuffer) {
+        if (onSnapshotUpdate && containerRef.current) {
+          const auditText = extractAuditTextFromRoot(containerRef.current);
+          onSnapshotUpdate(auditText, nextBuffer);
+        } else if (onDocxBufferChange) {
+          onDocxBufferChange(nextBuffer);
+        }
+      }
+
+      setSaveStatus('saved');
+      setTimeout(() => setSaveStatus('idle'), 1800);
+    },
+    [selectedPhoto, applyLivePhotoSizeToDom, onSnapshotUpdate, onDocxBufferChange]
+  );
+
+  // Save raster/pixel edits (Crop / Rotate / Flip / Tone / Redact / Blur / Callout / Replace) in-place
+  const commitTransformedPhoto = useCallback(
+    async (payload: SavedPhotoPayload, preserveCurrentWidth: boolean = false) => {
+      if (!selectedPhoto) return;
+      const { imgEl, src: oldSrc, imageIndex, mediaPath, widthPx, heightPx } = selectedPhoto;
+
+      setSaveStatus('saving');
+      const targetW = preserveCurrentWidth ? widthPx : Math.min(720, Math.max(48, payload.width));
+      const targetH = preserveCurrentWidth
+        ? Math.max(24, Math.round(targetW * (payload.height / Math.max(1, payload.width))))
+        : Math.max(24, Math.round(targetW * (payload.height / Math.max(1, payload.width))));
+
+      imgEl.src = payload.dataUrl;
+      imgEl.alt = payload.alt;
+      imgEl.style.filter = 'none';
+      applyLivePhotoSizeToDom(imgEl, targetW, targetH);
 
       let nextBuffer = latestBufferRef.current;
       if (latestBufferRef.current) {
@@ -521,10 +691,11 @@ export function WordDocumentViewer({
           mediaPath,
           imgSrc: oldSrc,
           imageIndex,
-          newImageDataUrl: saved.dataUrl,
-          newWidthPx: saved.width,
-          newHeightPx: saved.height,
-          newAltText: saved.alt,
+          newImageDataUrl: payload.dataUrl,
+          newWidthPx: targetW,
+          newHeightPx: targetH,
+          preserveExistingWidth: false,
+          newAltText: payload.alt,
         });
         if (replaced.buffer !== latestBufferRef.current) {
           skipRenderBuffersRef.current.add(replaced.buffer);
@@ -533,9 +704,25 @@ export function WordDocumentViewer({
         }
       }
 
+      setSelectedPhoto((prev) =>
+        prev
+          ? {
+              ...prev,
+              src: payload.dataUrl,
+              alt: payload.alt,
+              widthPx: targetW,
+              heightPx: targetH,
+              history: [
+                ...prev.history,
+                { src: payload.dataUrl, widthPx: targetW, heightPx: targetH, alt: payload.alt },
+              ],
+            }
+          : null
+      );
+
       if (nextBuffer) {
         if (onPhotoEdited) {
-          onPhotoEdited(oldSrc, saved, nextBuffer, imageIndex);
+          onPhotoEdited(oldSrc, { ...payload, width: targetW, height: targetH }, nextBuffer, imageIndex);
         } else if (onSnapshotUpdate && containerRef.current) {
           const auditText = extractAuditTextFromRoot(containerRef.current);
           onSnapshotUpdate(auditText, nextBuffer);
@@ -545,14 +732,14 @@ export function WordDocumentViewer({
       }
 
       setSaveStatus('saved');
-      setTimeout(() => setSaveStatus('idle'), 2000);
+      setTimeout(() => setSaveStatus('idle'), 1800);
     },
-    [activePhoto, onPhotoEdited, onSnapshotUpdate, onDocxBufferChange]
+    [selectedPhoto, applyLivePhotoSizeToDom, onPhotoEdited, onSnapshotUpdate, onDocxBufferChange]
   );
 
   /**
    * Delegated click handler inside rendered Word container: handles QA mark clicks,
-   * embedded photograph editing, and running header/footer modal triggers.
+   * in-pane embedded photograph selection/editing, and running header/footer modal triggers.
    */
   const handleContainerClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -585,8 +772,12 @@ export function WordDocumentViewer({
       if (imgEl) {
         e.stopPropagation();
         e.preventDefault();
-        void openPhotoEditorForImg(imgEl);
+        void selectPhotoInPane(imgEl);
         return;
+      }
+
+      if (selectedPhoto) {
+        setSelectedPhoto(null);
       }
 
       const hfEl = target.closest('section.docx header, section.docx footer');
@@ -595,28 +786,8 @@ export function WordDocumentViewer({
         onOpenHeaderFooterModal();
       }
     },
-    [issues, onSelectIssue, onOpenHeaderFooterModal, openPhotoEditorForImg]
+    [issues, onSelectIssue, onOpenHeaderFooterModal, selectPhotoInPane, selectedPhoto]
   );
-
-  const handleContainerMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement | null;
-    const wrapper = rootWrapperRef.current;
-    if (!target || !wrapper) return;
-
-    const imgEl = target.closest('section.docx img') as HTMLImageElement | null;
-    if (!imgEl) {
-      if (hoveredPhoto) setHoveredPhoto(null);
-      return;
-    }
-
-    const imgRect = imgEl.getBoundingClientRect();
-    const wrapRect = wrapper.getBoundingClientRect();
-    const top = Math.max(44, imgRect.top - wrapRect.top + 8);
-    const left = Math.max(8, imgRect.right - wrapRect.left - 96);
-    if (!hoveredPhoto || hoveredPhoto.imgEl !== imgEl) {
-      setHoveredPhoto({ imgEl, top, left });
-    }
-  }, [hoveredPhoto]);
 
   /**
    * Applies QA issue highlights incrementally across pages using multi-node phrase wrapping
@@ -731,6 +902,10 @@ export function WordDocumentViewer({
 
         if (isCancelled || !containerRef.current) return;
 
+        await repairDocxRenderedImages(containerRef.current, docxBuffer);
+
+        if (isCancelled || !containerRef.current) return;
+
         const pages = containerRef.current.querySelectorAll('section.docx');
         const count = pages.length > 0 ? pages.length : 1;
         setPageCount(count);
@@ -740,6 +915,7 @@ export function WordDocumentViewer({
 
         setupInteractiveWordDocument();
         applyIssueHighlightsIncremental(issues, selectedIssueId);
+        setSelectedPhoto(null);
       } catch (err: any) {
         console.error('Word rendering error:', err);
         if (!isCancelled) {
@@ -890,6 +1066,34 @@ export function WordDocumentViewer({
 
     const targetMark = locateAndHighlightNow();
 
+    // If issue originates from or points to an embedded photograph (OCR finding or photo plate issue), scroll straight to the photo
+    if (!targetMark && issue && issue.imageIndex !== undefined) {
+      const allImgs = Array.from<HTMLImageElement>(root.querySelectorAll<HTMLImageElement>('section.docx img'));
+      const targetImg = allImgs[issue.imageIndex];
+      if (targetImg) {
+        targetImg.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        targetImg.classList.add('word-qa-jump-pulse');
+        const pulseTimer = setTimeout(() => targetImg.classList.remove('word-qa-jump-pulse'), 2200);
+        const rectTimer = setTimeout(() => {
+          if (onJumpRectResolved && targetImg.isConnected) {
+            const rect = targetImg.getBoundingClientRect();
+            onJumpRectResolved(issue, {
+              top: rect.top,
+              bottom: rect.bottom,
+              left: rect.left,
+              right: rect.right,
+              width: rect.width,
+              height: rect.height,
+            });
+          }
+        }, 260);
+        return () => {
+          clearTimeout(pulseTimer);
+          clearTimeout(rectTimer);
+        };
+      }
+    }
+
     if (targetMark && !clickedDirectlyInViewer) {
       targetMark.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
       const pulseTimer = setTimeout(() => {
@@ -960,12 +1164,13 @@ export function WordDocumentViewer({
     handleDocumentInput();
   };
 
-  const scaledWidthPx = Math.round(naturalPageWidth * (zoomLevel / 100));
+  const scaleFactor = zoomLevel / 100;
+  const scaledWidthPx = Math.round(naturalPageWidth * scaleFactor);
+  const scaledHeightStyle = naturalStageHeight > 0 ? `${Math.round(naturalStageHeight * scaleFactor)}px` : undefined;
 
   return (
     <div
       ref={rootWrapperRef}
-      onMouseLeave={() => setHoveredPhoto(null)}
       className="relative w-full h-full flex flex-col overflow-hidden bg-[#f3f2f1] select-text"
     >
       {/* Compact Document Control Bar */}
@@ -989,49 +1194,53 @@ export function WordDocumentViewer({
 
           <div className="h-4 w-px bg-slate-200 mx-0.5" />
 
-          {/* Selection Formatting Buttons */}
-          <div className="flex items-center gap-0.5">
+          {/* Selection Formatting Buttons (disabled when Strict Formatting Lock is enabled) */}
+          <div className={`flex items-center gap-0.5 ${strictFormatting ? 'opacity-45' : ''}`}>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('bold');
+                if (!strictFormatting) handleExecCommand('bold');
               }}
-              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
-              title="Bold (Ctrl+B)"
+              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
+              title={strictFormatting ? 'Unlock formatting to alter Bold style' : 'Bold (Ctrl+B)'}
             >
               <Bold className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('italic');
+                if (!strictFormatting) handleExecCommand('italic');
               }}
-              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
-              title="Italic (Ctrl+I)"
+              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
+              title={strictFormatting ? 'Unlock formatting to alter Italic style' : 'Italic (Ctrl+I)'}
             >
               <Italic className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('underline');
+                if (!strictFormatting) handleExecCommand('underline');
               }}
-              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
-              title="Underline (Ctrl+U)"
+              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
+              title={strictFormatting ? 'Unlock formatting to alter Underline style' : 'Underline (Ctrl+U)'}
             >
               <Underline className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('strikeThrough');
+                if (!strictFormatting) handleExecCommand('strikeThrough');
               }}
-              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
-              title="Strikethrough"
+              className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
+              title={strictFormatting ? 'Unlock formatting to alter Strikethrough' : 'Strikethrough'}
             >
               <Strikethrough className="w-3.5 h-3.5" />
             </button>
@@ -1040,58 +1249,63 @@ export function WordDocumentViewer({
           <div className="h-4 w-px bg-slate-200 mx-0.5 hidden md:block" />
 
           {/* Alignment & Lists */}
-          <div className="items-center gap-0.5 hidden md:flex">
+          <div className={`items-center gap-0.5 hidden md:flex ${strictFormatting ? 'opacity-45' : ''}`}>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('justifyLeft');
+                if (!strictFormatting) handleExecCommand('justifyLeft');
               }}
-              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
+              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
               title="Align Left"
             >
               <AlignLeft className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('justifyCenter');
+                if (!strictFormatting) handleExecCommand('justifyCenter');
               }}
-              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
+              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
               title="Align Center"
             >
               <AlignCenter className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('justifyRight');
+                if (!strictFormatting) handleExecCommand('justifyRight');
               }}
-              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
+              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
               title="Align Right"
             >
               <AlignRight className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('insertUnorderedList');
+                if (!strictFormatting) handleExecCommand('insertUnorderedList');
               }}
-              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
+              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
               title="Bullet List"
             >
               <List className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={strictFormatting}
               onMouseDown={(e) => {
                 e.preventDefault();
-                handleExecCommand('insertOrderedList');
+                if (!strictFormatting) handleExecCommand('insertOrderedList');
               }}
-              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
+              className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition disabled:cursor-not-allowed"
               title="Numbered List"
             >
               <ListOrdered className="w-3.5 h-3.5" />
@@ -1131,6 +1345,201 @@ export function WordDocumentViewer({
         </div>
       </div>
 
+      {/* Docked In-Pane Picture Format & Edit Toolbar (Replaces any popup modal) */}
+      {selectedPhoto && (
+        <InlinePhotoFormatBar
+          imageLabel={`Photo ${selectedPhoto.imageIndex + 1}`}
+          widthPx={selectedPhoto.widthPx}
+          heightPx={selectedPhoto.heightPx}
+          altText={selectedPhoto.alt}
+          lockAspect={lockPhotoAspect}
+          onToggleLockAspect={() => setLockPhotoAspect((prev) => !prev)}
+          onNumericResize={(w, h) => {
+            void handleCommitPhotoResize(w, h);
+          }}
+          onAltChange={(nextAlt) => {
+            selectedPhoto.imgEl.alt = nextAlt;
+            setSelectedPhoto((prev) => (prev ? { ...prev, alt: nextAlt } : null));
+            if (latestBufferRef.current) {
+              void resizeDocxMediaImage(latestBufferRef.current, {
+                mediaPath: selectedPhoto.mediaPath,
+                imgSrc: selectedPhoto.src,
+                imageIndex: selectedPhoto.imageIndex,
+                targetWidthPx: selectedPhoto.widthPx,
+                targetHeightPx: selectedPhoto.heightPx,
+                newAltText: nextAlt,
+              }).then((res) => {
+                if (res.buffer !== latestBufferRef.current) {
+                  skipRenderBuffersRef.current.add(res.buffer);
+                  latestBufferRef.current = res.buffer;
+                  onDocxBufferChange?.(res.buffer);
+                }
+              });
+            }
+          }}
+          toolMode={photoToolMode}
+          onChangeToolMode={(mode) => {
+            setPhotoToolMode(mode);
+            if (mode === 'crop') {
+              setCropNorm({ x: 0.08, y: 0.08, w: 0.84, h: 0.84 });
+            } else if (mode === 'resize') {
+              setPhotoAnnotations([]);
+            }
+          }}
+          cropAspect={cropAspect}
+          onChangeCropAspect={setCropAspect}
+          hasPendingCropOrAnnotations={
+            photoToolMode === 'crop' || photoAnnotations.length > 0
+          }
+          onApplyPendingOverlay={async () => {
+            const out = await renderTransformedPhotoToDataUrl({
+              src: selectedPhoto.src,
+              cropNorm: photoToolMode === 'crop' ? cropNorm : null,
+              annotations: photoAnnotations,
+              mimeType: selectedPhoto.preferredMime,
+            });
+            setPhotoAnnotations([]);
+            setPhotoToolMode('resize');
+            await commitTransformedPhoto(
+              { dataUrl: out.dataUrl, alt: selectedPhoto.alt, width: out.width, height: out.height },
+              false
+            );
+          }}
+          onCancelPendingOverlay={() => {
+            setPhotoAnnotations([]);
+            setPhotoToolMode('resize');
+          }}
+          onRotate={async (deg) => {
+            const out = await renderTransformedPhotoToDataUrl({
+              src: selectedPhoto.src,
+              rotationDeg: deg,
+              mimeType: selectedPhoto.preferredMime,
+            });
+            await commitTransformedPhoto(
+              { dataUrl: out.dataUrl, alt: selectedPhoto.alt, width: out.width, height: out.height },
+              false
+            );
+          }}
+          onFlip={async (axis) => {
+            const out = await renderTransformedPhotoToDataUrl({
+              src: selectedPhoto.src,
+              flipH: axis === 'h',
+              flipV: axis === 'v',
+              mimeType: selectedPhoto.preferredMime,
+            });
+            await commitTransformedPhoto(
+              { dataUrl: out.dataUrl, alt: selectedPhoto.alt, width: out.width, height: out.height },
+              true
+            );
+          }}
+          adjustments={photoAdjustments}
+          onPreviewAdjustments={(next) => {
+            setPhotoAdjustments(next);
+            selectedPhoto.imgEl.style.filter = `brightness(${next.brightness}%) contrast(${next.contrast}%) saturate(${next.saturation}%) ${
+              next.grayscale ? 'grayscale(100%)' : ''
+            }`;
+          }}
+          onCommitAdjustments={async (next) => {
+            setPhotoAdjustments(DEFAULT_PHOTO_ADJUSTMENTS);
+            const out = await renderTransformedPhotoToDataUrl({
+              src: selectedPhoto.src,
+              adjustments: next,
+              mimeType: selectedPhoto.preferredMime,
+            });
+            await commitTransformedPhoto(
+              { dataUrl: out.dataUrl, alt: selectedPhoto.alt, width: out.width, height: out.height },
+              true
+            );
+          }}
+          onResetAdjustments={() => {
+            setPhotoAdjustments(DEFAULT_PHOTO_ADJUSTMENTS);
+            selectedPhoto.imgEl.style.filter = 'none';
+          }}
+          onReplaceFile={(file) => {
+            const reader = new FileReader();
+            reader.onload = async () => {
+              if (typeof reader.result === 'string') {
+                const probe = new Image();
+                probe.onload = async () => {
+                  await commitTransformedPhoto(
+                    {
+                      dataUrl: reader.result as string,
+                      alt: selectedPhoto.alt,
+                      width: probe.naturalWidth || selectedPhoto.widthPx,
+                      height: probe.naturalHeight || selectedPhoto.heightPx,
+                    },
+                    true
+                  );
+                };
+                probe.src = reader.result;
+              }
+            };
+            reader.readAsDataURL(file);
+          }}
+          canUndoPhoto={selectedPhoto.history.length > 1}
+          onUndoPhoto={async () => {
+            if (selectedPhoto.history.length <= 1) return;
+            const trimmed = selectedPhoto.history.slice(0, -1);
+            const prevSnap = trimmed[trimmed.length - 1];
+            selectedPhoto.imgEl.src = prevSnap.src;
+            selectedPhoto.imgEl.alt = prevSnap.alt;
+            applyLivePhotoSizeToDom(selectedPhoto.imgEl, prevSnap.widthPx, prevSnap.heightPx);
+            setSelectedPhoto((p) =>
+              p
+                ? {
+                    ...p,
+                    src: prevSnap.src,
+                    alt: prevSnap.alt,
+                    widthPx: prevSnap.widthPx,
+                    heightPx: prevSnap.heightPx,
+                    history: trimmed,
+                  }
+                : null
+            );
+            if (latestBufferRef.current) {
+              const res = await replaceDocxMediaImage(latestBufferRef.current, {
+                mediaPath: selectedPhoto.mediaPath,
+                imageIndex: selectedPhoto.imageIndex,
+                newImageDataUrl: prevSnap.src,
+                newWidthPx: prevSnap.widthPx,
+                newHeightPx: prevSnap.heightPx,
+                newAltText: prevSnap.alt,
+              });
+              if (res.buffer !== latestBufferRef.current) {
+                skipRenderBuffersRef.current.add(res.buffer);
+                latestBufferRef.current = res.buffer;
+                onDocxBufferChange?.(res.buffer);
+              }
+            }
+          }}
+          onDownloadPhoto={() => {
+            const a = document.createElement('a');
+            a.href = selectedPhoto.src;
+            a.download = `${(selectedPhoto.alt || 'photo').replace(/[^a-z0-9_-]+/gi, '_')}.png`;
+            a.click();
+          }}
+          onOcrCheckPhoto={
+            onOcrCheckPhoto
+              ? () =>
+                  onOcrCheckPhoto({
+                    imageIndex: selectedPhoto.imageIndex,
+                    src: selectedPhoto.src,
+                    alt: selectedPhoto.alt,
+                  })
+              : undefined
+          }
+          isOcrScanning={isOcrScanning}
+          onClose={() => {
+            if (selectedPhoto) {
+              selectedPhoto.imgEl.style.filter = 'none';
+            }
+            setSelectedPhoto(null);
+            setPhotoAnnotations([]);
+            setPhotoToolMode('resize');
+          }}
+        />
+      )}
+
       {/* Loading Overlay */}
       {isRendering && (
         <div className="absolute inset-0 z-30 bg-[#f3f2f1]/90 flex flex-col items-center justify-center gap-2 text-slate-700">
@@ -1154,55 +1563,54 @@ export function WordDocumentViewer({
           className="w-full min-h-full flex flex-col items-center py-6 px-4"
         >
           <div
-            style={{ width: `${scaledWidthPx}px`, minWidth: `${scaledWidthPx}px` }}
+            style={{
+              width: `${scaledWidthPx}px`,
+              minWidth: `${scaledWidthPx}px`,
+              height: scaledHeightStyle,
+            }}
             className="flex flex-col items-center relative"
           >
             <div
+              ref={scaledStageRef}
               style={{
-                transform: `scale(${zoomLevel / 100})`,
+                transform: `scale(${scaleFactor})`,
                 transformOrigin: 'top center',
               }}
-              className="transition-transform duration-150 flex flex-col items-center"
+              className="transition-transform duration-150 flex flex-col items-center relative"
             >
               <div
                 ref={containerRef}
                 onClick={handleContainerClick}
-                onMouseMove={handleContainerMouseMove}
                 className="word-docx-preview-root flex flex-col items-center"
               />
+
+              {/* Interactive In-Pane Resize Handles & Direct Crop/Redact Overlay inside Scaled Word Stage */}
+              {selectedPhoto && photoOverlayRect && (
+                <InlinePhotoOverlayBox
+                  rect={photoOverlayRect}
+                  zoomScale={scaleFactor}
+                  lockAspect={lockPhotoAspect}
+                  toolMode={photoToolMode}
+                  cropAspect={cropAspect}
+                  cropNorm={cropNorm}
+                  onCropNormChange={setCropNorm}
+                  annotations={photoAnnotations}
+                  onAddAnnotation={(ann) => setPhotoAnnotations((prev) => [...prev, ann])}
+                  onLiveResize={(nextW, nextH) => {
+                    applyLivePhotoSizeToDom(selectedPhoto.imgEl, nextW, nextH);
+                    setSelectedPhoto((prev) =>
+                      prev ? { ...prev, widthPx: nextW, heightPx: nextH } : null
+                    );
+                  }}
+                  onCommitResize={(finalW, finalH) => {
+                    void handleCommitPhotoResize(finalW, finalH);
+                  }}
+                />
+              )}
             </div>
           </div>
         </div>
       </div>
-
-      {/* Floating Edit Photo Button over hovered DOCX photograph */}
-      {hoveredPhoto && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            void openPhotoEditorForImg(hoveredPhoto.imgEl);
-          }}
-          style={{ top: `${hoveredPhoto.top}px`, left: `${hoveredPhoto.left}px` }}
-          className="absolute z-30 px-2.5 py-1 bg-slate-900/90 hover:bg-blue-600 text-white text-[11px] font-medium rounded shadow-lg flex items-center gap-1.5 transition cursor-pointer"
-          title="Crop, rotate, adjust, redact, or replace this photograph"
-        >
-          <ImageIcon className="w-3 h-3" />
-          <span>Edit Photo</span>
-        </button>
-      )}
-
-      {/* Interactive Document Photo Editor Modal */}
-      {activePhoto && (
-        <DocumentPhotoViewer
-          isOpen={!!activePhoto}
-          src={activePhoto.src}
-          alt={activePhoto.alt}
-          preferredMime={activePhoto.preferredMime}
-          onSavePhoto={handleSaveEditedPhoto}
-          onClose={() => setActivePhoto(null)}
-        />
-      )}
 
       {/* Wrapper styling: strictly preserve docx-preview native fonts, spacing, borders, widths, and margins */}
       <style>{`

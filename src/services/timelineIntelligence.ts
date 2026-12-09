@@ -45,7 +45,10 @@ const MONTH_NAMES: Record<string, number> = {
  * Robust date parser supporting DD/MM/YYYY, MM/DD/YYYY, YYYY-MM-DD, and natural text (15-Oct-2023, October 15, 2023)
  */
 export function parseDocumentDate(dateStr: string): Date | null {
-  const clean = dateStr.trim().replace(/(\d)(?:st|nd|rd|th)\b/gi, '$1');
+  const clean = dateStr
+    .trim()
+    .replace(/[.,;:]+$/, '')
+    .replace(/(\d)(?:st|nd|rd|th)\b/gi, '$1');
 
   // 1. Natural date: 15 October 2023, 15-Oct-2023, Oct 15, 2023
   const naturalMatch = clean.match(/(?:(\d{1,2})[\s\/-])?([a-zA-Z]{3,9})[\s\/-](\d{1,2})?(?:,?\s*(\d{4}))/i);
@@ -171,24 +174,71 @@ export function analyzeDocumentTimeline(rawDocumentText: string): {
     },
   ];
 
-  // Extract milestones
+  // Extract milestones (collect all occurrences to spot conflicting duplicates)
   DATE_MILESTONES.forEach(({ type, label, regex }) => {
-    const match = regex.exec(documentText);
-    if (match && match[1]) {
-      const rawDate = match[1].trim().replace(/[\r\n].*$/, '').replace(/[;].*$/, '').trim();
-      const parsedDate = parseDocumentDate(rawDate);
-      const lineNum = getLineNumber(documentText, match.index);
+    const globalRegex = new RegExp(regex.source, 'gi');
+    let match: RegExpExecArray | null;
+    while ((match = globalRegex.exec(documentText)) !== null) {
+      if (match[1]) {
+        const rawDate = match[1]
+          .trim()
+          .replace(/[\r\n].*$/, '')
+          .replace(/[.,;:\s]+$/, '')
+          .trim();
+        const parsedDate = parseDocumentDate(rawDate);
+        const lineNum = getLineNumber(documentText, match.index);
+        const cleanSnippet = match[0].replace(/[\r\n][\s\S]*$/, '').trim();
 
-      events.push({
-        id: `tl-event-${type}-${idCounter++}`,
-        eventType: type,
-        label,
-        rawDateStr: rawDate,
-        dateObj: parsedDate,
-        lineNumber: lineNum,
-        offset: match.index,
-        snippet: match[0],
-      });
+        events.push({
+          id: `tl-event-${type}-${idCounter++}`,
+          eventType: type,
+          label,
+          rawDateStr: rawDate,
+          dateObj: parsedDate,
+          lineNumber: lineNum,
+          offset: match.index,
+          snippet: cleanSnippet,
+        });
+      }
+    }
+  });
+
+  // Check conflicting duplicate milestone dates across sections (e.g., two different Dates of Loss or Survey Dates)
+  const eventsByType = new Map<TimelineEvent['eventType'], TimelineEvent[]>();
+  events.forEach((ev) => {
+    if (!ev.dateObj) return;
+    const arr = eventsByType.get(ev.eventType) || [];
+    arr.push(ev);
+    eventsByType.set(ev.eventType, arr);
+  });
+
+  eventsByType.forEach((list) => {
+    if (list.length < 2) return;
+    const first = list[0];
+    for (let k = 1; k < list.length; k++) {
+      const other = list[k];
+      if (
+        first.dateObj &&
+        other.dateObj &&
+        Math.abs(first.dateObj.getTime() - other.dateObj.getTime()) > 12 * 3600 * 1000
+      ) {
+        other.anomaly = `Conflicts with earlier ${first.label} (${first.rawDateStr} on line ${first.lineNumber})`;
+        issues.push({
+          id: `milestone-conflict-${idCounter++}`,
+          category: 'data-continuity',
+          severity: 'critical',
+          title: `Conflicting ${first.label} Across Sections`,
+          description: `${first.label} is stated as "${first.rawDateStr}" on line ${first.lineNumber}, but later cited as "${other.rawDateStr}" on line ${other.lineNumber}.`,
+          originalText: other.snippet,
+          suggestedText: other.snippet.replace(other.rawDateStr, first.rawDateStr),
+          startOffset: other.offset,
+          endOffset: other.offset + other.snippet.length,
+          lineNumber: other.lineNumber,
+          ruleId: 'conflicting-milestone-date',
+          autoApplicable: false,
+          explanation: `Milestone dates such as Date of Loss, Policy Inception, and Inspection Date must stay identical throughout the report.`,
+        });
+      }
     }
   });
 
@@ -275,6 +325,37 @@ export function analyzeDocumentTimeline(rawDocumentText: string): {
         ruleId: 'calendar-date-validity',
         autoApplicable: false,
         explanation: `Reports must not cite invalid dates that do not exist on the Gregorian calendar.`,
+      });
+    }
+  }
+
+  // C. Weekday vs. Calendar Date Validation (e.g., "Monday, October 15, 2024" -> Oct 15, 2024 was Tuesday)
+  const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const weekdayDateRegex = /\b(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\s+((?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})|(?:\d{1,2}(?:st|nd|rd|th)?[\s\/-]+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+\d{4})|(?:\d{4}[-\/]\d{1,2}[-\/]\d{1,2})|(?:\d{1,2}[-\/.]\d{1,2}[-\/.]\d{4}))\b/gi;
+  let wdMatch: RegExpExecArray | null;
+  while ((wdMatch = weekdayDateRegex.exec(documentText)) !== null) {
+    const statedDayRaw = wdMatch[1];
+    const datePart = wdMatch[2];
+    const parsed = parseDocumentDate(datePart);
+    if (!parsed) continue;
+    const actualWeekday = WEEKDAYS[parsed.getDay()];
+    if (actualWeekday.toLowerCase() !== statedDayRaw.toLowerCase()) {
+      const lineNum = getLineNumber(documentText, wdMatch.index);
+      const correctedSnippet = wdMatch[0].replace(new RegExp(`^${statedDayRaw}`, 'i'), actualWeekday);
+      issues.push({
+        id: `weekday-mismatch-${idCounter++}`,
+        category: 'data-continuity',
+        severity: 'critical',
+        title: `Weekday Mismatch: ${datePart} was ${actualWeekday}`,
+        description: `The date expression "${wdMatch[0]}" cites ${statedDayRaw}, but ${datePart} actually fell on ${actualWeekday}.`,
+        originalText: wdMatch[0],
+        suggestedText: correctedSnippet,
+        startOffset: wdMatch.index,
+        endOffset: wdMatch.index + wdMatch[0].length,
+        lineNumber: lineNum,
+        ruleId: 'weekday-calendar-mismatch',
+        autoApplicable: true,
+        explanation: `Stated day-of-week names must match the calendar date to preserve chronological credibility.`,
       });
     }
   }

@@ -18,8 +18,19 @@
   .word-docx-preview-root img {
     display: inline-block;
     max-width: 100%;
-    height: auto;
   }
+}
+
+.word-docx-preview-root section.docx {
+  box-sizing: border-box;
+  text-rendering: optimizeLegibility;
+}
+
+.word-docx-preview-root section.docx img.docx-image-broken-fallback {
+  min-width: 48px;
+  min-height: 36px;
+  background-color: #f8fafc;
+  border: 1px dashed #cbd5e1;
 }
 
 @keyframes wordQaJumpPulse {
@@ -40,4 +51,3 @@
 .word-qa-jump-pulse {
   animation: wordQaJumpPulse 1.1s ease-out 2;
 }
-

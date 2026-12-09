@@ -30,6 +30,11 @@ export interface ExtractedTable {
     line: number;
     snippet: string;
   };
+  markdownRows?: Array<{
+    label: string;
+    cells: Array<{ raw: string; numeric: number | null; startOffset: number; endOffset: number }>;
+    lineNumber: number;
+  }>;
 }
 
 /**
@@ -63,6 +68,7 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
   let inMarkdownTable = false;
   let mdHeaders: string[] = [];
   let mdItems: ExtractedTableItem[] = [];
+  let mdRows: NonNullable<ExtractedTable['markdownRows']> = [];
   let tableStartOffset = 0;
   let tableStartLine = 1;
   let tableTitle = '';
@@ -88,6 +94,7 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
           .slice(1, -1)
           .map(c => c.trim());
         mdItems = [];
+        mdRows = [];
       } else if (trimmed.match(/^\|(?:\s*:?-+:?\s*\|)+$/)) {
         // Divider line, skip
       } else {
@@ -98,12 +105,22 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
           .map(c => c.trim());
         if (cells.length >= 2) {
           const rowLabel = cells[0];
+          const rowParsedCells: Array<{ raw: string; numeric: number | null; startOffset: number; endOffset: number }> = [];
+          let searchFrom = 0;
           // Check subsequent cells for numerical values
           for (let c = 1; c < cells.length; c++) {
             const cellVal = cells[c];
             const num = parseNumber(cellVal);
+            const foundIdx = cellVal ? line.indexOf(cellVal, searchFrom) : -1;
+            const cellOffset = foundIdx >= 0 ? lineOffset + foundIdx : lineOffset;
+            if (foundIdx >= 0) searchFrom = foundIdx + cellVal.length;
+            rowParsedCells.push({
+              raw: cellVal,
+              numeric: num,
+              startOffset: cellOffset,
+              endOffset: cellOffset + cellVal.length,
+            });
             if (num !== null && num > 0) {
-              const cellOffset = lineOffset + line.indexOf(cellVal);
               mdItems.push({
                 metricName: rowLabel,
                 normalizedKey: normalizeKey(rowLabel),
@@ -111,12 +128,17 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
                 numericValue: num,
                 tableContext: tableTitle || 'Markdown Table',
                 rawSnippet: trimmed,
-                startOffset: cellOffset >= 0 ? cellOffset : lineOffset,
-                endOffset: (cellOffset >= 0 ? cellOffset : lineOffset) + cellVal.length,
+                startOffset: cellOffset,
+                endOffset: cellOffset + cellVal.length,
                 lineNumber: i + 1,
               });
             }
           }
+          mdRows.push({
+            label: rowLabel,
+            cells: rowParsedCells,
+            lineNumber: i + 1,
+          });
         }
       }
     } else {
@@ -131,11 +153,13 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
             endOffset: lineOffset,
             startLine: tableStartLine,
             endLine: i,
+            markdownRows: mdRows,
           });
         }
         inMarkdownTable = false;
         mdHeaders = [];
         mdItems = [];
+        mdRows = [];
       }
     }
 
@@ -152,6 +176,7 @@ export function extractTablesAndSchedules(text: string): ExtractedTable[] {
       endOffset: text.length,
       startLine: tableStartLine,
       endLine: lines.length,
+      markdownRows: mdRows,
     });
   }
 
@@ -288,6 +313,14 @@ export function performDeepTableTextCrossScan(rawText: string): QAIssue[] {
       const narrativeNum = parseNumber(narrativeRawVal);
       if (narrativeNum === null || narrativeNum <= 0) continue;
 
+      // Tighten unit/currency & standalone year safety to avoid comparing % or calendar years with currency amounts
+      const tableIsPct = tableItem.rawValue.includes('%');
+      const narrativeIsPct = narrativeRawVal.includes('%');
+      if (tableIsPct !== narrativeIsPct) continue;
+      if (/^(19|20)\d{2}$/.test(narrativeRawVal) && /[$€£¥₹]|Rs\.?|INR|USD|EUR|GBP/i.test(tableItem.rawValue)) {
+        continue;
+      }
+
       // Compare numeric values (tolerance for floating point)
       if (Math.abs(narrativeNum - tableItem.numericValue) > 0.01) {
         // Prevent duplicate issue for the exact same offset
@@ -358,6 +391,59 @@ export function performDeepTableTextCrossScan(rawText: string): QAIssue[] {
             autoApplicable: true,
             explanation: `Insurance loss computation schedules and accounting tables must balance mathematically. Stated net totals must exactly equal gross loss minus all itemized deductions.`,
           });
+        }
+      }
+    }
+
+    // CHECK 3: Vertical Column Total Verification in Markdown Tables
+    if (table.markdownRows && table.markdownRows.length >= 3) {
+      const lastRow = table.markdownRows[table.markdownRows.length - 1];
+      if (/\b(?:total|grand\s+total|sum|aggregate)\b/i.test(lastRow.label)) {
+        const dataRows = table.markdownRows
+          .slice(0, -1)
+          .filter((r) => !/\b(?:sub-?total|subtotal)\b/i.test(r.label));
+        if (dataRows.length >= 2) {
+          for (let colIdx = 0; colIdx < lastRow.cells.length; colIdx++) {
+            const totalCell = lastRow.cells[colIdx];
+            if (totalCell.numeric === null || totalCell.raw.includes('%')) continue;
+            const colHeader = table.headers[colIdx + 1] || `Column ${colIdx + 2}`;
+            if (/\b(?:rate|qty|quantity|%|percent|unit|sl|s\.?no|id)\b/i.test(colHeader)) continue;
+
+            let colSum = 0;
+            let numericCount = 0;
+            for (const dr of dataRows) {
+              const cell = dr.cells[colIdx];
+              if (cell && cell.numeric !== null && !cell.raw.includes('%')) {
+                colSum += cell.numeric;
+                numericCount++;
+              }
+            }
+
+            if (numericCount >= 2 && Math.abs(colSum - totalCell.numeric) > 0.05) {
+              const parsedTotal = parseFlexibleNumber(totalCell.raw);
+              const expectedFormatted = formatCurrencyAmount(colSum, {
+                currencySymbol: parsedTotal?.currencySymbol,
+                currencyCode: parsedTotal?.currencyCode,
+                isIndianFormat: parsedTotal?.isIndianFormat,
+                decimals: totalCell.raw.includes('.') ? 2 : 0,
+              });
+              issues.push({
+                id: `deep-scan-col-sum-${idCounter++}`,
+                category: 'data-continuity',
+                severity: 'critical',
+                title: `[Deep Scan] Column Total Mismatch in ${table.title || 'Table'} (${colHeader})`,
+                description: `Vertical sum of "${colHeader}" column across ${numericCount} rows equals ${expectedFormatted}, but stated "${lastRow.label}" row shows ${totalCell.raw} on line ${lastRow.lineNumber}.`,
+                originalText: totalCell.raw,
+                suggestedText: expectedFormatted,
+                startOffset: totalCell.startOffset,
+                endOffset: totalCell.endOffset,
+                lineNumber: lastRow.lineNumber,
+                ruleId: 'deep-scan-column-sum',
+                autoApplicable: true,
+                explanation: `Table column totals must reconcile exactly with the sum of their constituent rows.`,
+              });
+            }
+          }
         }
       }
     }

@@ -26,6 +26,10 @@ export interface QAIssue {
   explanation?: string;
   isAiGenerated?: boolean;
   aiConfidence?: number;
+  sourceType?: 'text' | 'image-ocr';
+  imageIndex?: number;
+  imageAlt?: string;
+  ocrExtractedText?: string;
 }
 
 export interface AISuggestionOption {

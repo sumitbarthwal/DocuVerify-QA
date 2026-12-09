@@ -106,20 +106,30 @@ export async function extractDocxMetadata(arrayBuffer: ArrayBuffer): Promise<{
       footerText = footerSegments.join(' | ');
     }
 
-    // Extract embedded media images (word/media/*) using lightweight Blob URLs
+    // Extract embedded media images (word/media/*) using durable data URLs so photos never break across reloads
     // Yield cooperatively between media entries to avoid UI frame drops on image-heavy reports
-    const mediaFiles = Object.keys(zip.files).filter(k => /^word\/media\//i.test(k));
+    const mediaFiles = Object.keys(zip.files).filter(k => /^word\/media\//i.test(k) && !zip.files[k].dir);
     let sliceStart = typeof performance !== 'undefined' ? performance.now() : 0;
+    const MIME_BY_EXT: Record<string, string> = {
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      gif: 'image/gif',
+      webp: 'image/webp',
+      bmp: 'image/bmp',
+      svg: 'image/svg+xml',
+      tif: 'image/tiff',
+      tiff: 'image/tiff',
+      avif: 'image/avif',
+    };
     for (const mf of mediaFiles) {
-      const uint8 = await zip.files[mf].async('uint8array');
+      const b64 = await zip.files[mf].async('base64');
       const ext = mf.split('.').pop()?.toLowerCase() || 'png';
-      const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'png' ? 'image/png' : 'image/gif';
+      const mime = MIME_BY_EXT[ext] || 'image/png';
       const filename = mf.split('/').pop() || mf;
-      const blob = new Blob([uint8], { type: mime });
-      const blobUrl = URL.createObjectURL(blob);
       images.push({
         name: filename,
-        dataUrl: blobUrl
+        dataUrl: `data:${mime};base64,${b64}`,
       });
       if (typeof performance !== 'undefined' && performance.now() - sliceStart > 12) {
         await yieldToMain();
@@ -699,19 +709,9 @@ export async function parseImportedDocument(
         ],
         convertImage: mammoth.images.imgElement((image: any) => {
           return image.read("base64").then(async (imageBuffer: string) => {
-            try {
-              const byteCharacters = atob(imageBuffer);
-              const byteArray = new Uint8Array(byteCharacters.length);
-              for (let i = 0; i < byteCharacters.length; i++) {
-                byteArray[i] = byteCharacters.charCodeAt(i);
-              }
-              const blob = new Blob([byteArray], { type: image.contentType });
-              const blobUrl = URL.createObjectURL(blob);
-              await yieldToMain();
-              return { src: blobUrl };
-            } catch {
-              return { src: "data:" + image.contentType + ";base64," + imageBuffer };
-            }
+            await yieldToMain();
+            const mime = image.contentType || 'image/png';
+            return { src: `data:${mime};base64,${imageBuffer}` };
           });
         })
       };

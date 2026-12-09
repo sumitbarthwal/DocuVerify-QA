@@ -6,6 +6,7 @@ import {
   Search,
   Crosshair,
   Loader2,
+  ScanText,
 } from 'lucide-react';
 import { QAIssue, QACategory, QASeverity } from '../types';
 
@@ -19,6 +20,8 @@ interface QASidebarProps {
   onSelectIssue: (id: string | null) => void;
   onTriggerAiScan?: () => void;
   isAiScanning?: boolean;
+  onTriggerOcrScan?: () => void;
+  isOcrScanning?: boolean;
   onAddCustomDictionaryTerm?: (term: string) => void;
 }
 
@@ -32,6 +35,8 @@ export const QASidebar: React.FC<QASidebarProps> = ({
   onSelectIssue,
   onTriggerAiScan,
   isAiScanning = false,
+  onTriggerOcrScan,
+  isOcrScanning = false,
   onAddCustomDictionaryTerm,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<QACategory | 'all'>('all');
@@ -90,17 +95,36 @@ export const QASidebar: React.FC<QASidebarProps> = ({
             <span className="text-xs font-semibold text-slate-500 tabular-nums">({activeIssues.length})</span>
           </div>
 
-          {onTriggerAiScan && (
-            <button
-              type="button"
-              onClick={onTriggerAiScan}
-              disabled={isAiScanning}
-              className="px-2 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-md transition flex items-center gap-1 disabled:opacity-50"
-            >
-              {isAiScanning && <Loader2 className="w-3 h-3 animate-spin text-blue-600" />}
-              <span>{isAiScanning ? 'Checking...' : 'AI Check'}</span>
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {onTriggerOcrScan && (
+              <button
+                type="button"
+                onClick={onTriggerOcrScan}
+                disabled={isOcrScanning}
+                className="px-2 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-md transition flex items-center gap-1 disabled:opacity-50 whitespace-nowrap"
+                title="Run OCR on document photographs and cross-check calculations & text"
+              >
+                {isOcrScanning ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                ) : (
+                  <ScanText className="w-3 h-3 text-blue-600" />
+                )}
+                <span>{isOcrScanning ? 'OCR...' : 'Scan Photos'}</span>
+              </button>
+            )}
+
+            {onTriggerAiScan && (
+              <button
+                type="button"
+                onClick={onTriggerAiScan}
+                disabled={isAiScanning}
+                className="px-2 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-md transition flex items-center gap-1 disabled:opacity-50 whitespace-nowrap"
+              >
+                {isAiScanning && <Loader2 className="w-3 h-3 animate-spin text-blue-600" />}
+                <span>{isAiScanning ? 'Checking...' : 'AI Check'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Batch Auto-Apply */}
@@ -414,12 +438,19 @@ function IssueCard({
           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${severityDotColor}`} />
           <span className={`font-semibold capitalize ${severityTextColor}`}>{issue.severity}</span>
           <span className="text-slate-300">•</span>
-          <span className="font-mono text-slate-400 tabular-nums">Line {issue.lineNumber}</span>
+          {issue.sourceType === 'image-ocr' ? (
+            <span className="font-mono text-slate-500 tabular-nums truncate">
+              Photo {(issue.imageIndex ?? 0) + 1} · OCR
+              {issue.startOffset >= 0 ? ` · Line ${issue.lineNumber}` : ''}
+            </span>
+          ) : (
+            <span className="font-mono text-slate-400 tabular-nums">Line {issue.lineNumber}</span>
+          )}
         </div>
 
         <span className="inline-flex items-center gap-1 text-blue-600 font-medium shrink-0">
           <Crosshair className="w-3 h-3" />
-          <span>Locate</span>
+          <span>{issue.sourceType === 'image-ocr' && issue.startOffset < 0 ? 'View Photo' : 'Locate'}</span>
         </span>
       </div>
 

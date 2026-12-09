@@ -216,7 +216,15 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
   const dedupedIssues: QAIssue[] = [];
   for (const issue of sortedIssues) {
     const existing = dedupedIssues.find(d => {
-      if (d.startOffset === issue.startOffset && d.endOffset === issue.endOffset) {
+      if (d.startOffset >= 0 && d.startOffset === issue.startOffset && d.endOffset === issue.endOffset) {
+        return true;
+      }
+      if (
+        d.startOffset < 0 &&
+        issue.startOffset < 0 &&
+        d.imageIndex === issue.imageIndex &&
+        d.title === issue.title
+      ) {
         return true;
       }
       const sameOrPairedDomain =
