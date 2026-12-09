@@ -533,36 +533,71 @@ function patchParagraphSplitRuns(
       return paraXml;
     }
 
-    // Try exact match first, then normalized smart-quote / nbsp match (1:1 character length preserved)
+    // Try exact match first, then 1:1 normalized match, then collapsed-whitespace mapped match
     let searchHaystack = joined;
     let searchNeedle = oldText;
-    if (!searchHaystack.includes(searchNeedle)) {
+    const rawOccurrences: Array<{ start: number; end: number }> = [];
+
+    if (searchHaystack.includes(searchNeedle)) {
+      let searchPos = 0;
+      while (searchPos <= searchHaystack.length - searchNeedle.length) {
+        const found = searchHaystack.indexOf(searchNeedle, searchPos);
+        if (found === -1) break;
+        rawOccurrences.push({ start: found, end: found + searchNeedle.length });
+        searchPos = found + searchNeedle.length;
+      }
+    } else {
       const normJoined = normalizeDocxComparable(joined);
       if (normJoined.length === joined.length && normJoined.includes(normalizedOld)) {
-        searchHaystack = normJoined;
-        searchNeedle = normalizedOld;
+        let searchPos = 0;
+        while (searchPos <= normJoined.length - normalizedOld.length) {
+          const found = normJoined.indexOf(normalizedOld, searchPos);
+          if (found === -1) break;
+          rawOccurrences.push({ start: found, end: found + normalizedOld.length });
+          searchPos = found + normalizedOld.length;
+        }
       } else {
-        return paraXml;
+        // Build whitespace-collapsed string with exact index map back to joined string
+        const compactNeedle = normalizedOld.replace(/\s+/g, ' ').trim();
+        if (compactNeedle.length >= 2) {
+          let compactStr = '';
+          const origIndices: number[] = [];
+          let prevSpace = false;
+          for (let ci = 0; ci < normJoined.length; ci++) {
+            const ch = normJoined[ci];
+            if (/\s/.test(ch)) {
+              if (!prevSpace && compactStr.length > 0) {
+                compactStr += ' ';
+                origIndices.push(ci);
+                prevSpace = true;
+              }
+            } else {
+              compactStr += ch;
+              origIndices.push(ci);
+              prevSpace = false;
+            }
+          }
+          let searchPos = 0;
+          while (searchPos <= compactStr.length - compactNeedle.length) {
+            const found = compactStr.indexOf(compactNeedle, searchPos);
+            if (found === -1) break;
+            const origStart = origIndices[found];
+            const origEnd = origIndices[found + compactNeedle.length - 1] + 1;
+            rawOccurrences.push({ start: origStart, end: origEnd });
+            searchPos = found + compactNeedle.length;
+          }
+        }
       }
     }
 
-    // Apply all non-overlapping occurrences from right to left so plain offsets stay valid
-    const occurrences: number[] = [];
-    let searchPos = 0;
-    while (searchPos <= searchHaystack.length - searchNeedle.length) {
-      const found = searchHaystack.indexOf(searchNeedle, searchPos);
-      if (found === -1) break;
-      occurrences.push(found);
-      searchPos = found + searchNeedle.length;
-    }
-    if (occurrences.length === 0) return paraXml;
+    if (rawOccurrences.length === 0) return paraXml;
 
     // Clone mutable decoded fragments per <w:t> node (preserves enclosing <w:r><w:rPr>...</w:rPr>)
     const nodeTexts = tNodes.map((n) => n.decoded);
 
-    for (let k = occurrences.length - 1; k >= 0; k--) {
-      const matchStart = occurrences[k];
-      const matchEnd = matchStart + searchNeedle.length;
+    for (let k = rawOccurrences.length - 1; k >= 0; k--) {
+      const matchStart = rawOccurrences[k].start;
+      const matchEnd = rawOccurrences[k].end;
 
       let firstIdx = -1;
       for (let i = 0; i < tNodes.length; i++) {

@@ -1,37 +1,34 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { 
-  Bold, 
-  Italic, 
-  Heading1, 
-  Heading2, 
-  List, 
-  Table as TableIcon, 
-  Search, 
-  Replace, 
-  Eye, 
-  Edit3, 
-  Clock, 
-  FileText, 
-  BookOpen, 
-  Sparkles,
+import {
+  Bold,
+  Italic,
+  Heading1,
+  Heading2,
+  List,
+  Table as TableIcon,
+  Search,
+  Replace,
+  Eye,
+  Edit3,
+  Clock,
+  FileText,
   Wand2,
   Check,
-  ChevronDown,
-  ChevronUp,
-  FileCheck2,
   X,
-  Sliders,
   Maximize2,
+  Minimize2,
+  PanelRightClose,
+  PanelRightOpen,
   Image as ImageIcon,
   Scissors,
   Columns2,
-  SplitSquareHorizontal,
-  Plus
+  AlertCircle,
 } from 'lucide-react';
 import { QAIssue, ReportStats } from '../types';
 import { autoFormatDocumentText } from '../services/uniformityRules';
+import { patchDocxArrayBuffer } from '../services/docxEngineService';
 import { DocumentPageView } from './DocumentPageView';
-import { WordDocumentViewer, DocxInPlacePatchSignal } from './WordDocumentViewer';
+import { WordDocumentViewer, DocxInPlacePatchSignal, TargetRectBox } from './WordDocumentViewer';
 import { FloatingFixBox } from './FloatingFixBox';
 import { DocumentPhotoViewer } from './DocumentPhotoViewer';
 
@@ -41,12 +38,15 @@ interface DocumentEditorProps {
   issues: QAIssue[];
   stats: ReportStats;
   selectedIssueId: string | null;
+  jumpRequestToken?: number;
   onSelectIssue: (id: string | null) => void;
   headerText?: string;
   footerText?: string;
   docxBuffer?: ArrayBuffer | null;
   onDocxBufferChange?: (buffer: ArrayBuffer) => void;
+  onSnapshotUpdate?: (updatedContent: string, updatedBuffer: ArrayBuffer | null) => void;
   inPlacePatchSignal?: DocxInPlacePatchSignal | null;
+  onTriggerInPlacePatch?: (signal: DocxInPlacePatchSignal) => void;
   images?: Array<{ name: string; dataUrl: string }>;
   onOpenHeaderFooterModal?: () => void;
   onApplyFix?: (issue: QAIssue) => void;
@@ -55,15 +55,55 @@ interface DocumentEditorProps {
   onAddCustomDictionaryTerm?: (term: string) => void;
   onOpenExportPreview?: () => void;
   filename?: string;
-  onApplyAllVerified?: () => void;
-  onTriggerAiScan?: () => void;
-  isAiScanning?: boolean;
   isQaScanning?: boolean;
-  canUndo?: boolean;
-  canRedo?: boolean;
-  onUndo?: () => void;
-  onRedo?: () => void;
-  onOpenIntelligenceModal?: () => void;
+  strictFormatting?: boolean;
+  onToggleStrictFormatting?: () => void;
+  isSidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
+  fullscreenIssuesDrawer?: React.ReactNode;
+}
+
+/**
+ * Computes exact pixel Y offset of `charIndex` inside a wrapped <textarea> using an offscreen mirror.
+ */
+function scrollTextareaToOffset(textarea: HTMLTextAreaElement, fullText: string, charIndex: number) {
+  try {
+    const cs = window.getComputedStyle(textarea);
+    const mirror = document.createElement('div');
+    mirror.style.position = 'fixed';
+    mirror.style.top = '-9999px';
+    mirror.style.left = '-9999px';
+    mirror.style.visibility = 'hidden';
+    mirror.style.whiteSpace = 'pre-wrap';
+    mirror.style.wordWrap = 'break-word';
+    mirror.style.boxSizing = cs.boxSizing;
+    mirror.style.width = `${textarea.clientWidth}px`;
+    mirror.style.paddingTop = cs.paddingTop;
+    mirror.style.paddingRight = cs.paddingRight;
+    mirror.style.paddingBottom = cs.paddingBottom;
+    mirror.style.paddingLeft = cs.paddingLeft;
+    mirror.style.fontFamily = cs.fontFamily;
+    mirror.style.fontSize = cs.fontSize;
+    mirror.style.lineHeight = cs.lineHeight;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.textContent = fullText.slice(0, charIndex);
+
+    const marker = document.createElement('span');
+    marker.textContent = '|';
+    mirror.appendChild(marker);
+    document.body.appendChild(mirror);
+
+    const targetY = marker.offsetTop;
+    document.body.removeChild(mirror);
+
+    textarea.scrollTop = Math.max(0, targetY - textarea.clientHeight * 0.4);
+  } catch {
+    const textBefore = fullText.slice(0, charIndex);
+    const line = (textBefore.match(/\n/g) || []).length;
+    textarea.scrollTop = Math.max(0, line * 24 - 120);
+  }
 }
 
 export const DocumentEditor: React.FC<DocumentEditorProps> = ({
@@ -72,12 +112,15 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   issues,
   stats,
   selectedIssueId,
+  jumpRequestToken = 0,
   onSelectIssue,
   headerText,
   footerText,
   docxBuffer,
   onDocxBufferChange,
+  onSnapshotUpdate,
   inPlacePatchSignal,
+  onTriggerInPlacePatch,
   images,
   onOpenHeaderFooterModal,
   onApplyFix,
@@ -86,15 +129,14 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   onAddCustomDictionaryTerm,
   onOpenExportPreview,
   filename,
-  onApplyAllVerified,
-  onTriggerAiScan,
-  isAiScanning,
   isQaScanning,
-  canUndo,
-  canRedo,
-  onUndo,
-  onRedo,
-  onOpenIntelligenceModal,
+  strictFormatting = true,
+  onToggleStrictFormatting,
+  isSidebarCollapsed = false,
+  onToggleSidebar,
+  isFullscreen = false,
+  onToggleFullscreen,
+  fullscreenIssuesDrawer,
 }) => {
   const [viewMode, setViewMode] = useState<'page' | 'split' | 'edit' | 'preview'>('page');
   const [showFindReplace, setShowFindReplace] = useState(false);
@@ -102,43 +144,20 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   const [replaceQuery, setReplaceQuery] = useState('');
   const [matchCount, setMatchCount] = useState(0);
   const [formatNotice, setFormatNotice] = useState<string | null>(null);
-  const [showHeaderFooterSync, setShowHeaderFooterSync] = useState(true);
+  const [showFullscreenDrawer, setShowFullscreenDrawer] = useState(false);
 
   // Floating fix box state in Audit Overlay Mode
   const [overlayActiveIssue, setOverlayActiveIssue] = useState<QAIssue | null>(null);
-  const [overlayTargetRect, setOverlayTargetRect] = useState<{
-    top: number;
-    bottom: number;
-    left: number;
-    right: number;
-    width: number;
-    height: number;
-  } | null>(null);
+  const [overlayTargetRect, setOverlayTargetRect] = useState<TargetRectBox | null>(null);
 
   // Photo viewer state
   const [activePhoto, setActivePhoto] = useState<{ src: string; alt: string; caption?: string } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
-
-  // Sync scroll line numbers with textarea
   const lineNumbersRef = useRef<HTMLDivElement>(null);
-
-  // Extract metadata for persistent header/footer synchronicity
-  const titleMatch = content.match(/^#\s+([^\n\r]+)/m);
-  const docTitle = titleMatch ? titleMatch[1].trim() : 'Survey & Assessment Report';
-
-  const refMatch = content.match(/\b(?:survey\s*ref(?:erence)?(?:\s*no\.?|#)?|ref(?:erence)?\s*(?:no\.?|#)?)\s*[:=–-]?\s*([A-Za-z0-9\/\-\.]{4,30})\b/i);
-  const surveyRef = refMatch ? refMatch[1].trim() : 'SRV-REF-AUTO';
-
-  const policyMatch = content.match(/\b(?:policy\s*(?:no\.?|number|#))\s*[:=–-]?\s*([A-Za-z0-9\/\-\.]{4,30})\b/i);
-  const policyNo = policyMatch ? policyMatch[1].trim() : 'POL-PENDING';
-
-  const claimMatch = content.match(/\b(?:claim\s*(?:no\.?|number|#))\s*[:=–-]?\s*([A-Za-z0-9\/\-\.]{4,30})\b/i);
-  const claimNo = claimMatch ? claimMatch[1].trim() : 'CLM-PENDING';
-
-  const effectiveHeader = (headerText && headerText.trim()) ? headerText : `${docTitle} | Ref: ${surveyRef}`;
-  const effectiveFooter = (footerText && footerText.trim()) ? footerText : `Policy: ${policyNo} | Claim: ${claimNo}`;
+  const patchTokenRef = useRef<number>(2000);
+  const overlayClickRef = useRef<string | null>(null);
 
   const handleScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
     if (lineNumbersRef.current) {
@@ -146,7 +165,19 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
     }
   };
 
-  // Format actions helper
+  // Escape exits full-screen mode when no floating box is active
+  useEffect(() => {
+    if (!isFullscreen || !onToggleFullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !overlayActiveIssue && !activePhoto) {
+        onToggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isFullscreen, onToggleFullscreen, overlayActiveIssue, activePhoto]);
+
+  // Format actions helper (for Source/Split textarea)
   const insertFormatting = (prefix: string, suffix: string = '') => {
     const textarea = textareaRef.current;
     if (!textarea) return;
@@ -165,21 +196,26 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   };
 
   const handleInsertTable = () => {
-    const tableTemplate = `\nTable 1: Operational Metrics Summary\n| Metric Name | Baseline | Q3 Target | Actual |\n|---|---|---|---|\n| System Uptime | 99.9% | 99.95% | 99.98% |\n| Latency (ms) | 42ms | 35ms | 32ms |\n`;
+    const tableTemplate = `\n| Metric Name | Baseline | Target | Actual |\n|---|---|---|---|\n| Item 1 | 100 | 110 | 108 |\n`;
     insertFormatting(tableTemplate);
   };
 
   const handleAutoFormat = () => {
+    if (docxBuffer && strictFormatting) {
+      setFormatNotice('Strict Formatting is active — original Word styles and layout are locked');
+      setTimeout(() => setFormatNotice(null), 3000);
+      return;
+    }
     const formatted = autoFormatDocumentText(content);
     onChange(formatted);
-    setFormatNotice('Document formatted: tables aligned, spacing normalized, trailing spaces purged');
-    setTimeout(() => setFormatNotice(null), 3500);
+    setFormatNotice('Document whitespace and table columns aligned');
+    setTimeout(() => setFormatNotice(null), 3000);
   };
 
   const handleInsertPageBreak = () => {
-    insertFormatting('\n\n---\n<!-- Page Break -->\n\n');
-    setFormatNotice('Manual page break inserted (---)');
-    setTimeout(() => setFormatNotice(null), 2500);
+    insertFormatting('\n\n---\n\n');
+    setFormatNotice('Page break inserted');
+    setTimeout(() => setFormatNotice(null), 2200);
   };
 
   // Find and replace operations
@@ -197,46 +233,53 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
     }
   }, [findQuery, content]);
 
-  const handleReplaceAll = () => {
+  const handleReplaceAll = async () => {
     if (!findQuery) return;
     try {
       const regex = new RegExp(escapeRegExp(findQuery), 'gi');
       const updated = content.replace(regex, replaceQuery);
-      onChange(updated);
+
+      if (docxBuffer) {
+        const replacements = [{ oldText: findQuery, newText: replaceQuery }];
+        const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+        onTriggerInPlacePatch?.({
+          token: ++patchTokenRef.current,
+          replacements,
+          resultBuffer: patched,
+        });
+        if (onSnapshotUpdate) {
+          onSnapshotUpdate(updated, patched);
+        } else {
+          onDocxBufferChange?.(patched);
+          onChange(updated);
+        }
+      } else {
+        onChange(updated);
+      }
     } catch (err) {
       console.error(err);
     }
   };
 
-  // Calculate lines lazily only when raw editor or split view needs line numbers
   const lineCount = React.useMemo(() => Math.max(1, (content.match(/\n/g) || []).length + 1), [content]);
   const lineNumbers = React.useMemo(() => {
     if (viewMode !== 'edit' && viewMode !== 'split') return [];
     const cap = viewMode === 'split' ? Math.min(lineCount, 300) : Math.min(lineCount, 4000);
     return Array.from({ length: cap }, (_, i) => i + 1);
   }, [lineCount, viewMode]);
-  const explicitBreaksCount = React.useMemo(
-    () => (content.match(/^\s*(?:---|\*\*\*|___)\s*$/gm) || []).length,
-    [content]
-  );
-  const estimatedPagesCount = Math.max(1, Math.ceil(lineCount / 48) + explicitBreaksCount);
 
-  // Jump to issue in Textarea editor
   const jumpToIssueInEditor = (issue: QAIssue) => {
     setViewMode('edit');
     setTimeout(() => {
       if (textareaRef.current && issue.startOffset >= 0) {
         textareaRef.current.focus();
         textareaRef.current.setSelectionRange(issue.startOffset, issue.endOffset);
-        const textBefore = content.slice(0, issue.startOffset);
-        const line = (textBefore.match(/\n/g) || []).length;
-        const lineHeight = 24;
-        textareaRef.current.scrollTop = Math.max(0, line * lineHeight - 120);
+        scrollTextareaToOffset(textareaRef.current, content, issue.startOffset);
       }
     }, 50);
   };
 
-  // Scroll to selected issue offset if available across all view modes
+  // Scroll to selected issue phrase in Split, Source Editor, or Audit Overlay
   useEffect(() => {
     if (!selectedIssueId) {
       setOverlayActiveIssue(null);
@@ -244,117 +287,148 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
       return;
     }
 
-    const issue = issues.find(i => i.id === selectedIssueId);
+    const issue = issues.find((i) => i.id === selectedIssueId);
+    if (!issue) return;
 
-    if (viewMode === 'preview' && issue) {
+    if (viewMode === 'preview' && !docxBuffer) {
+      const fromOverlay = overlayClickRef.current === selectedIssueId;
+      overlayClickRef.current = null;
       setOverlayActiveIssue(issue);
+
+      if (fromOverlay) return;
+
       const el = document.getElementById(`issue-highlight-${selectedIssueId}`);
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        el.classList.add('ring-4', 'ring-blue-500', 'animate-pulse');
+        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        el.classList.add('word-qa-jump-pulse');
         setTimeout(() => {
-          const rect = el.getBoundingClientRect();
-          setOverlayTargetRect({
-            top: rect.top,
-            bottom: rect.bottom,
-            left: rect.left,
-            right: rect.right,
-            width: rect.width,
-            height: rect.height,
-          });
-          el.classList.remove('ring-4', 'ring-blue-500', 'animate-pulse');
-        }, 120);
+          if (el.isConnected) {
+            const rect = el.getBoundingClientRect();
+            setOverlayTargetRect({
+              top: rect.top,
+              bottom: rect.bottom,
+              left: rect.left,
+              right: rect.right,
+              width: rect.width,
+              height: rect.height,
+            });
+          }
+          el.classList.remove('word-qa-jump-pulse');
+        }, 250);
       } else {
         setOverlayTargetRect(null);
       }
-    } else if (viewMode === 'edit' && textareaRef.current && issue) {
-      if (issue.startOffset >= 0) {
+    } else if ((viewMode === 'edit' || viewMode === 'split') && textareaRef.current) {
+      if (issue.startOffset >= 0 && issue.endOffset <= content.length) {
         textareaRef.current.focus();
         textareaRef.current.setSelectionRange(issue.startOffset, issue.endOffset);
-        const textBefore = content.slice(0, issue.startOffset);
-        const line = (textBefore.match(/\n/g) || []).length;
-        const lineHeight = 24;
-        textareaRef.current.scrollTop = Math.max(0, line * lineHeight - 120);
+        scrollTextareaToOffset(textareaRef.current, content, issue.startOffset);
+      } else if (issue.originalText) {
+        const idx = content.toLowerCase().indexOf(issue.originalText.trim().toLowerCase());
+        if (idx !== -1) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(idx, idx + issue.originalText.trim().length);
+          scrollTextareaToOffset(textareaRef.current, content, idx);
+        }
       }
     }
-  }, [selectedIssueId, viewMode, issues, content]);
+  }, [selectedIssueId, jumpRequestToken, viewMode, issues, content, docxBuffer]);
+
+  const showRawSourceTools = viewMode === 'edit' || viewMode === 'split' || !docxBuffer;
 
   return (
-    <div className="flex flex-col h-full bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden relative select-text">
-      {/* Editor Top Toolbar */}
-      <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2 select-none">
-        <div className="flex items-center gap-1">
-          {/* Format buttons */}
-          <button
-            onClick={() => insertFormatting('**', '**')}
-            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded transition"
-            title="Bold (**text**)"
-          >
-            <Bold className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => insertFormatting('*', '*')}
-            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded transition"
-            title="Italic (*text*)"
-          >
-            <Italic className="w-4 h-4" />
-          </button>
-          <div className="h-4 w-px bg-slate-300 mx-1" />
-          <button
-            onClick={() => insertFormatting('# ')}
-            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded transition text-xs font-bold"
-            title="Heading 1 (# Title)"
-          >
-            <Heading1 className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => insertFormatting('## ')}
-            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded transition text-xs font-bold"
-            title="Heading 2 (## Subheading)"
-          >
-            <Heading2 className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => insertFormatting('- ')}
-            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded transition"
-            title="Bullet List (- item)"
-          >
-            <List className="w-4 h-4" />
-          </button>
-          <button
-            onClick={handleInsertTable}
-            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded transition"
-            title="Insert Structured Table"
-          >
-            <TableIcon className="w-4 h-4" />
-          </button>
-          
-          {/* Insert Page Break */}
-          <button
-            onClick={handleInsertPageBreak}
-            className="px-2 py-1 text-slate-700 hover:text-blue-900 hover:bg-blue-50 border border-slate-200 hover:border-blue-300 rounded transition flex items-center gap-1.5 text-xs font-semibold"
-            title="Insert a page break marker (---) into the document"
-          >
-            <Scissors className="w-3.5 h-3.5 text-blue-600" />
-            <span className="hidden sm:inline">Page Break</span>
-          </button>
+    <div
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 bg-white flex flex-col overflow-hidden select-text'
+          : 'flex flex-col h-full w-full bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden relative select-text'
+      }
+    >
+      {/* Clean Single Top Toolbar */}
+      <div className="px-3 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 select-none shrink-0">
+        <div className="flex items-center gap-1 flex-wrap">
+          {showRawSourceTools && (
+            <>
+              <button
+                type="button"
+                onClick={() => insertFormatting('**', '**')}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition"
+                title="Bold"
+              >
+                <Bold className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertFormatting('*', '*')}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition"
+                title="Italic"
+              >
+                <Italic className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertFormatting('# ')}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition"
+                title="Heading 1"
+              >
+                <Heading1 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertFormatting('## ')}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition"
+                title="Heading 2"
+              >
+                <Heading2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertFormatting('- ')}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition"
+                title="Bullet List"
+              >
+                <List className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleInsertTable}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition"
+                title="Insert Table"
+              >
+                <TableIcon className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleInsertPageBreak}
+                className="px-2 py-1 text-slate-700 hover:bg-slate-100 border border-slate-200 rounded transition flex items-center gap-1 text-xs font-medium"
+                title="Insert page break"
+              >
+                <Scissors className="w-3.5 h-3.5 text-slate-500" />
+                <span className="hidden lg:inline">Break</span>
+              </button>
+              <div className="h-4 w-px bg-slate-200 mx-1" />
+            </>
+          )}
+
+          {!docxBuffer && (
+            <button
+              type="button"
+              onClick={handleAutoFormat}
+              className="px-2 py-1 text-slate-700 hover:bg-slate-100 border border-slate-200 rounded transition flex items-center gap-1 text-xs font-medium"
+              title="Clean spacing and align tables"
+            >
+              <Wand2 className="w-3.5 h-3.5 text-slate-600" />
+              <span className="hidden sm:inline">Format</span>
+            </button>
+          )}
 
           <button
-            onClick={handleAutoFormat}
-            className="px-2 py-1 text-slate-700 hover:text-indigo-900 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 rounded transition flex items-center gap-1.5 text-xs font-semibold"
-            title="Auto-format document: align markdown tables, trim trailing whitespace, normalize line spacing"
-          >
-            <Wand2 className="w-3.5 h-3.5 text-indigo-600" />
-            <span className="hidden sm:inline">Format &amp; Align</span>
-          </button>
-
-          <div className="h-4 w-px bg-slate-300 mx-1" />
-          
-          {/* Find & Replace trigger */}
-          <button
+            type="button"
             onClick={() => setShowFindReplace(!showFindReplace)}
-            className={`p-1.5 rounded transition flex items-center gap-1 text-xs font-medium ${
-              showFindReplace ? 'bg-blue-100 text-blue-800' : 'text-slate-600 hover:bg-slate-200/60'
+            className={`px-2 py-1 rounded transition flex items-center gap-1 text-xs font-medium border ${
+              showFindReplace
+                ? 'bg-blue-50 text-blue-700 border-blue-200'
+                : 'text-slate-600 border-transparent hover:bg-slate-100'
             }`}
             title="Find and Replace"
           >
@@ -363,83 +437,142 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
           </button>
         </div>
 
-        {/* Multi-View Switcher: Word Page Layout vs Split View vs Audit Overlay vs Text Editor */}
+        {/* View Mode Switcher & Pane Expand / Full-Screen Controls */}
         <div className="flex items-center gap-1.5 flex-wrap">
-          <div className="flex items-center gap-1 bg-slate-200/70 p-0.5 rounded-lg text-xs font-medium">
+          <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg text-xs font-medium border border-slate-200">
             <button
+              type="button"
               onClick={() => {
                 setViewMode('page');
                 setOverlayActiveIssue(null);
               }}
-              className={`px-2.5 py-1.5 rounded-md flex items-center gap-1.5 transition ${
+              className={`px-2.5 py-1 rounded-md flex items-center gap-1.5 transition whitespace-nowrap ${
                 viewMode === 'page'
-                  ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                  ? 'bg-white text-slate-900 font-semibold shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
-              title="Word Page Document Layout"
             >
               <FileText className="w-3.5 h-3.5" />
               <span>Word View</span>
             </button>
 
             <button
+              type="button"
               onClick={() => {
                 setViewMode('split');
                 setOverlayActiveIssue(null);
               }}
-              className={`px-2.5 py-1.5 rounded-md flex items-center gap-1.5 transition ${
+              className={`px-2.5 py-1 rounded-md flex items-center gap-1.5 transition whitespace-nowrap ${
                 viewMode === 'split'
-                  ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                  ? 'bg-white text-slate-900 font-semibold shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
-              title="Split View: Text editor on left, live updating Word Page View on right"
             >
-              <Columns2 className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Split View</span>
+              <Columns2 className="w-3.5 h-3.5" />
+              <span>Split</span>
             </button>
 
             <button
+              type="button"
               onClick={() => {
                 setViewMode('preview');
                 setOverlayActiveIssue(null);
               }}
-              className={`px-2.5 py-1.5 rounded-md flex items-center gap-1.5 transition ${
+              className={`px-2.5 py-1 rounded-md flex items-center gap-1.5 transition whitespace-nowrap ${
                 viewMode === 'preview'
-                  ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                  ? 'bg-white text-slate-900 font-semibold shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
-              title="Audit Overlay with interactive error highlights"
             >
               <Eye className="w-3.5 h-3.5" />
-              <span>Audit Overlay</span>
+              <span>Audit</span>
             </button>
 
             <button
+              type="button"
               onClick={() => {
                 setViewMode('edit');
                 setOverlayActiveIssue(null);
               }}
-              className={`px-2.5 py-1.5 rounded-md flex items-center gap-1.5 transition ${
+              className={`px-2.5 py-1 rounded-md flex items-center gap-1.5 transition whitespace-nowrap ${
                 viewMode === 'edit'
-                  ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                  ? 'bg-white text-slate-900 font-semibold shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
-              title="Full Text and Markdown Editor"
             >
               <Edit3 className="w-3.5 h-3.5" />
-              <span>Editor</span>
+              <span>Source</span>
             </button>
           </div>
 
-          {/* Export & Print Preview Button */}
           {onOpenExportPreview && (
             <button
+              type="button"
               onClick={onOpenExportPreview}
-              className="px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition flex items-center gap-1.5 shadow-2xs"
-              title="Open interactive multi-format export and print preview"
+              className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition hidden xl:inline-flex items-center gap-1 whitespace-nowrap"
+              title="Export Preview"
             >
-              <Eye className="w-3.5 h-3.5 text-blue-600" />
-              <span className="hidden sm:inline">Export Preview</span>
+              <Eye className="w-3.5 h-3.5 text-slate-500" />
+              <span>Preview</span>
+            </button>
+          )}
+
+          {/* In Fullscreen Mode: Toggle Slide-Over Issues Drawer */}
+          {isFullscreen && fullscreenIssuesDrawer && (
+            <button
+              type="button"
+              onClick={() => setShowFullscreenDrawer((prev) => !prev)}
+              className={`px-2.5 py-1 text-xs font-semibold rounded-lg border transition flex items-center gap-1.5 whitespace-nowrap ${
+                showFullscreenDrawer
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+              }`}
+              title="Toggle QA Issues Panel"
+            >
+              <AlertCircle className="w-3.5 h-3.5" />
+              <span>Issues ({issues.length})</span>
+            </button>
+          )}
+
+          {/* Expand Edit Pane (Collapse / Restore QA Sidebar) */}
+          {!isFullscreen && onToggleSidebar && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border transition whitespace-nowrap ${
+                isSidebarCollapsed
+                  ? 'bg-blue-50 text-blue-700 border-blue-200'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+              title={isSidebarCollapsed ? 'Show QA Panel' : 'Expand Document Pane'}
+            >
+              {isSidebarCollapsed ? (
+                <PanelRightOpen className="w-3.5 h-3.5" />
+              ) : (
+                <PanelRightClose className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden lg:inline">{isSidebarCollapsed ? 'Show QA' : 'Expand'}</span>
+            </button>
+          )}
+
+          {/* Full Screen Edit Mode */}
+          {onToggleFullscreen && (
+            <button
+              type="button"
+              onClick={onToggleFullscreen}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg border transition whitespace-nowrap ${
+                isFullscreen
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+              title={isFullscreen ? 'Exit Full Screen (Esc)' : 'Full Screen Edit Mode'}
+            >
+              {isFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+              <span>{isFullscreen ? 'Exit Full Screen' : 'Full Screen'}</span>
             </button>
           )}
         </div>
@@ -447,8 +580,8 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
 
       {/* Find & Replace Bar */}
       {showFindReplace && (
-        <div className="px-4 py-2 border-b border-slate-200 bg-slate-100/90 flex flex-wrap items-center gap-2 text-xs">
-          <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-md px-2 py-1 shadow-2xs">
+        <div className="px-4 py-2 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-md px-2 py-1">
             <Search className="w-3.5 h-3.5 text-slate-400" />
             <input
               type="text"
@@ -459,13 +592,11 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
               autoFocus
             />
             {findQuery && (
-              <span className="text-[10px] text-slate-400 font-mono">
-                {matchCount} {matchCount === 1 ? 'match' : 'matches'}
-              </span>
+              <span className="text-[10px] text-slate-400 font-mono tabular-nums">{matchCount}</span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-md px-2 py-1 shadow-2xs">
+          <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-md px-2 py-1">
             <Replace className="w-3.5 h-3.5 text-slate-400" />
             <input
               type="text"
@@ -477,14 +608,16 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
           </div>
 
           <button
+            type="button"
             onClick={handleReplaceAll}
             disabled={!findQuery || matchCount === 0}
-            className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed"
+            className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md font-medium transition disabled:opacity-50"
           >
             Replace All
           </button>
 
           <button
+            type="button"
             onClick={() => setShowFindReplace(false)}
             className="p-1 text-slate-400 hover:text-slate-600 ml-auto"
           >
@@ -493,235 +626,148 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
         </div>
       )}
 
-      {/* Auto-Format Notification Toast */}
       {formatNotice && (
-        <div className="px-4 py-1.5 bg-emerald-50 border-b border-emerald-200 text-xs text-emerald-800 flex items-center gap-2 animate-fadeIn">
+        <div className="px-4 py-1.5 bg-emerald-50 border-b border-emerald-200 text-xs text-emerald-800 flex items-center gap-2">
           <Check className="w-3.5 h-3.5 text-emerald-600" />
           <span>{formatNotice}</span>
         </div>
       )}
 
-      {/* Synchronized Running Header & Footer Audit Indicator */}
-      {showHeaderFooterSync && (
-        <div className="bg-slate-50/95 border-b border-slate-200 px-4 py-1.5 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2 shadow-xs">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-bold text-slate-700 uppercase tracking-wider text-[9px] bg-slate-200/80 px-1.5 py-0.5 rounded">
-              Original Header
-            </span>
-            <span className="text-slate-800 font-medium truncate max-w-xs">{effectiveHeader}</span>
-            <span className="text-slate-300">|</span>
-            {onOpenHeaderFooterModal && (
-              <button
-                onClick={onOpenHeaderFooterModal}
-                className="text-blue-600 hover:text-blue-800 hover:underline flex items-center gap-1 font-semibold"
-                title="Review original draft header and footer"
-              >
-                <Sliders className="w-3 h-3 text-blue-600" />
-                <span>Configure Header/Footer</span>
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-bold text-slate-700 uppercase tracking-wider text-[9px] bg-slate-200/80 px-1.5 py-0.5 rounded">
-              Original Footer
-            </span>
-            <span className="text-slate-700 font-medium truncate max-w-xs">{effectiveFooter}</span>
-            <span className="text-slate-300">|</span>
-            <span className="text-blue-700 font-semibold font-mono text-[10px]">Page &#123;PAGE&#125; of &#123;NUMPAGES&#125;</span>
-            <button 
-              onClick={() => setShowHeaderFooterSync(false)}
-              className="text-slate-400 hover:text-slate-600 p-0.5 ml-1"
-              title="Hide Running Header/Footer Bar"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Main Document Content Canvas */}
-      <div className="flex-1 relative flex overflow-hidden">
-        {viewMode === 'page' ? (
-          <DocumentPageView
-            content={content}
-            onChange={onChange}
-            issues={issues}
-            stats={stats}
-            selectedIssueId={selectedIssueId}
-            onSelectIssue={onSelectIssue}
-            headerText={headerText}
-            footerText={footerText}
-            docxBuffer={docxBuffer}
-            onDocxBufferChange={onDocxBufferChange}
-            inPlacePatchSignal={inPlacePatchSignal}
-            images={images}
-            onOpenHeaderFooterModal={onOpenHeaderFooterModal}
-            onApplyFix={onApplyFix}
-            onApplyManualFix={onApplyManualFix}
-            onIgnoreIssue={onIgnoreIssue}
-            onJumpToEditor={jumpToIssueInEditor}
-            filename={filename}
-            onApplyAllVerified={onApplyAllVerified}
-            onTriggerAiScan={onTriggerAiScan}
-            isAiScanning={isAiScanning}
-            isQaScanning={isQaScanning}
-            canUndo={canUndo}
-            canRedo={canRedo}
-            onUndo={onUndo}
-            onRedo={onRedo}
-            onOpenIntelligenceModal={onOpenIntelligenceModal}
-          />
-        ) : viewMode === 'split' ? (
-          /* Split View: Left side Text Editor, Right side Live Document Page View */
-          <div className="flex-1 flex flex-col md:flex-row overflow-hidden divide-y md:divide-y-0 md:divide-x divide-slate-200">
-            {/* Left Column: Interactive Text Editor */}
-            <div className="w-full md:w-1/2 h-1/2 md:h-full flex flex-col bg-white overflow-hidden min-w-0">
-              <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-between">
-                <span className="flex items-center gap-1.5">
-                  <Edit3 className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Markdown / Raw Source</span>
-                </span>
-                <span className="text-[11px] text-slate-500 font-normal">
-                  {isQaScanning ? 'Analyzing...' : 'Auto-syncs right'}
-                </span>
-              </div>
-              <div className="flex-1 relative flex overflow-hidden">
-                <div
-                  ref={lineNumbersRef}
-                  className="w-11 bg-slate-50 border-r border-slate-200/80 py-3 select-none overflow-hidden text-right pr-2 font-mono text-xs text-slate-400 tabular-nums"
-                >
-                  {lineNumbers.map((num) => (
-                    <div key={num} className="leading-6">
-                      {num}
-                    </div>
-                  ))}
+      {/* Main Content Canvas (+ optional fullscreen slide-over drawer) */}
+      <div className="flex-1 relative flex overflow-hidden min-h-0">
+        <div className="flex-1 relative flex overflow-hidden min-w-0">
+          {viewMode === 'page' ? (
+            <DocumentPageView
+              content={content}
+              onChange={onChange}
+              issues={issues}
+              stats={stats}
+              selectedIssueId={selectedIssueId}
+              jumpRequestToken={jumpRequestToken}
+              onSelectIssue={onSelectIssue}
+              headerText={headerText}
+              footerText={footerText}
+              docxBuffer={docxBuffer}
+              onDocxBufferChange={onDocxBufferChange}
+              onSnapshotUpdate={onSnapshotUpdate}
+              inPlacePatchSignal={inPlacePatchSignal}
+              onTriggerInPlacePatch={onTriggerInPlacePatch}
+              images={images}
+              onOpenHeaderFooterModal={onOpenHeaderFooterModal}
+              onApplyFix={onApplyFix}
+              onApplyManualFix={onApplyManualFix}
+              onIgnoreIssue={onIgnoreIssue}
+              onAddCustomDictionaryTerm={onAddCustomDictionaryTerm}
+              onJumpToEditor={jumpToIssueInEditor}
+              filename={filename}
+              strictFormatting={strictFormatting}
+              onToggleStrictFormatting={onToggleStrictFormatting}
+            />
+          ) : viewMode === 'split' ? (
+            <div className="flex-1 flex flex-col md:flex-row overflow-hidden divide-y md:divide-y-0 md:divide-x divide-slate-200">
+              {/* Left Column: Text Editor */}
+              <div className="w-full md:w-[42%] h-1/2 md:h-full flex flex-col bg-white overflow-hidden min-w-0">
+                <div className="flex-1 relative flex overflow-hidden">
+                  <div
+                    ref={lineNumbersRef}
+                    className="w-10 bg-slate-50 border-r border-slate-200/80 py-3 select-none overflow-hidden text-right pr-2 font-mono text-xs text-slate-400 tabular-nums"
+                  >
+                    {lineNumbers.map((num) => (
+                      <div key={num} className="leading-6">
+                        {num}
+                      </div>
+                    ))}
+                  </div>
+                  <textarea
+                    ref={textareaRef}
+                    value={content}
+                    onChange={(e) => onChange(e.target.value)}
+                    onScroll={handleScroll}
+                    placeholder="Edit document source..."
+                    className="w-full h-full p-3 outline-hidden resize-none font-sans text-slate-800 text-[14px] leading-6 bg-white overflow-y-auto selection:bg-blue-100"
+                    spellCheck={false}
+                  />
                 </div>
-                <textarea
-                  value={content}
-                  onChange={(e) => onChange(e.target.value)}
-                  onScroll={handleScroll}
-                  placeholder="Write or edit document here..."
-                  className="w-full h-full p-3 outline-hidden resize-none font-['Plus_Jakarta_Sans',sans-serif] text-slate-800 text-[14px] leading-6 bg-white overflow-y-auto selection:bg-blue-100"
-                  spellCheck={false}
-                />
               </div>
-            </div>
 
-            {/* Right Column: Live Word Page View */}
-            <div className="w-full md:w-1/2 h-1/2 md:h-full flex flex-col overflow-hidden bg-[#f3f2f1] min-w-0">
-              <div className="px-3 py-1.5 bg-white border-b border-[#d2d0ce] text-xs font-semibold text-slate-700 flex items-center justify-between">
-                <span className="flex items-center gap-1.5">
-                  <FileText className="w-3.5 h-3.5 text-[#185abd]" />
-                  <span className="font-bold text-[#185abd]">Microsoft Word Live Preview</span>
-                </span>
-                <span className="text-[11px] font-medium text-emerald-700 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-600" />
-                  <span>Live Synchronized</span>
-                </span>
-              </div>
-              <div className="flex-1 overflow-hidden">
+              {/* Right Column: Live Word Page View */}
+              <div className="w-full md:w-[58%] h-1/2 md:h-full flex flex-col overflow-hidden bg-[#ecebe9] min-w-0">
                 <DocumentPageView
                   content={content}
                   onChange={onChange}
                   issues={issues}
                   stats={stats}
                   selectedIssueId={selectedIssueId}
+                  jumpRequestToken={jumpRequestToken}
                   onSelectIssue={onSelectIssue}
                   headerText={headerText}
                   footerText={footerText}
                   docxBuffer={docxBuffer}
                   onDocxBufferChange={onDocxBufferChange}
+                  onSnapshotUpdate={onSnapshotUpdate}
                   inPlacePatchSignal={inPlacePatchSignal}
+                  onTriggerInPlacePatch={onTriggerInPlacePatch}
                   images={images}
                   onOpenHeaderFooterModal={onOpenHeaderFooterModal}
                   onApplyFix={onApplyFix}
                   onApplyManualFix={onApplyManualFix}
                   onIgnoreIssue={onIgnoreIssue}
+                  onAddCustomDictionaryTerm={onAddCustomDictionaryTerm}
                   onJumpToEditor={jumpToIssueInEditor}
                   filename={filename}
-                  onApplyAllVerified={onApplyAllVerified}
-                  onTriggerAiScan={onTriggerAiScan}
-                  isAiScanning={isAiScanning}
-                  isQaScanning={isQaScanning}
-                  canUndo={canUndo}
-                  canRedo={canRedo}
-                  onUndo={onUndo}
-                  onRedo={onRedo}
+                  strictFormatting={strictFormatting}
+                  onToggleStrictFormatting={onToggleStrictFormatting}
                 />
               </div>
             </div>
-          </div>
-        ) : viewMode === 'edit' ? (
-          <>
-            {/* Line Numbers Gutter */}
-            <div
-              ref={lineNumbersRef}
-              className="hidden sm:block w-12 bg-slate-50 border-r border-slate-200/80 py-4 select-none overflow-hidden text-right pr-3 font-mono text-xs text-slate-400"
-            >
-              {lineNumbers.map((num) => (
-                <div key={num} className="leading-6">
-                  {num}
-                </div>
-              ))}
-            </div>
-
-            {/* Editable Textarea with Page Break Visualiser Helper Bar */}
-            <div className="flex-1 relative h-full flex flex-col min-w-0">
-              <div className="px-4 py-1.5 bg-indigo-50/70 border-b border-indigo-100 text-xs text-indigo-900 flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2">
-                  <Scissors className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>
-                    <strong>Page Break Visualiser:</strong> ~{estimatedPagesCount} estimated page{estimatedPagesCount !== 1 ? 's' : ''} ({explicitBreaksCount} manual page break{explicitBreaksCount !== 1 ? 's' : ''})
-                  </span>
-                </div>
-                <button
-                  onClick={handleInsertPageBreak}
-                  className="px-2 py-0.5 bg-white border border-indigo-200 hover:border-indigo-400 text-indigo-700 font-semibold rounded text-[11px] transition flex items-center gap-1 shadow-2xs"
-                  title="Insert a page break marker (---) into document"
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>Insert Page Break</span>
-                </button>
+          ) : viewMode === 'edit' ? (
+            <>
+              <div
+                ref={lineNumbersRef}
+                className="hidden sm:block w-12 bg-slate-50 border-r border-slate-200/80 py-4 select-none overflow-hidden text-right pr-3 font-mono text-xs text-slate-400 tabular-nums"
+              >
+                {lineNumbers.map((num) => (
+                  <div key={num} className="leading-6">
+                    {num}
+                  </div>
+                ))}
               </div>
-
               <textarea
                 ref={textareaRef}
                 id="document-editor-textarea"
                 value={content}
                 onChange={(e) => onChange(e.target.value)}
                 onScroll={handleScroll}
-                placeholder="Paste, write, or upload your document report here to begin automated QA verification..."
-                className="w-full flex-1 p-4 sm:p-6 outline-hidden resize-none font-['Plus_Jakarta_Sans',sans-serif] text-slate-800 text-[15px] leading-6 bg-white overflow-y-auto overflow-x-auto selection:bg-blue-100"
+                placeholder="Paste, write, or upload your document here..."
+                className="w-full flex-1 p-4 sm:p-6 outline-hidden resize-none font-sans text-slate-800 text-[15px] leading-6 bg-white overflow-y-auto selection:bg-blue-100"
                 spellCheck={false}
               />
-            </div>
-          </>
-        ) : docxBuffer ? (
-          /* Authentic Formatted Audit Overlay for Uploaded Word (.docx) Documents */
-          <div
-            className="flex-1 flex flex-col overflow-hidden bg-[#f3f2f1] relative"
-            onClick={() => {
-              if (overlayActiveIssue) {
-                setOverlayActiveIssue(null);
-                setOverlayTargetRect(null);
-                onSelectIssue(null);
-              }
-            }}
-          >
-            <div className="px-4 py-2 bg-white border-b border-slate-200 flex items-center justify-between text-xs text-slate-600 shrink-0">
-              <span className="font-semibold text-slate-800">Audit Overlay Mode — Original Formatting Preserved</span>
-              <span>Click any highlighted issue directly inside the formatted Word pages</span>
-            </div>
-            <div className="flex-1 overflow-hidden">
+            </>
+          ) : docxBuffer ? (
+            <div
+              className="flex-1 flex flex-col overflow-hidden bg-[#ecebe9] relative"
+              onClick={() => {
+                if (overlayActiveIssue) {
+                  setOverlayActiveIssue(null);
+                  setOverlayTargetRect(null);
+                  onSelectIssue(null);
+                }
+              }}
+            >
               <WordDocumentViewer
                 docxBuffer={docxBuffer}
                 onDocxBufferChange={onDocxBufferChange}
+                onSnapshotUpdate={onSnapshotUpdate}
                 inPlacePatchSignal={inPlacePatchSignal}
                 issues={issues}
                 selectedIssueId={selectedIssueId}
+                jumpRequestToken={jumpRequestToken}
                 onSelectIssue={(issue, rect) => {
                   onSelectIssue(issue.id);
+                  setOverlayActiveIssue(issue);
+                  setOverlayTargetRect(rect);
+                }}
+                onJumpRectResolved={(issue, rect) => {
                   setOverlayActiveIssue(issue);
                   setOverlayTargetRect(rect);
                 }}
@@ -731,39 +777,44 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                 headerText={headerText}
                 footerText={footerText}
                 isEditable={false}
+                strictFormatting={strictFormatting}
+                onToggleStrictFormatting={onToggleStrictFormatting}
               />
             </div>
-          </div>
-        ) : (
-          /* Audit Overlay View: Visual highlight of issues in context for plain/PDF/markdown files */
-          <div 
-            ref={previewContainerRef}
-            className="flex-1 p-6 overflow-y-auto bg-white text-slate-800 text-[15px] leading-relaxed relative"
-            onClick={() => {
-              if (overlayActiveIssue) {
-                setOverlayActiveIssue(null);
-                setOverlayTargetRect(null);
-                onSelectIssue(null);
-              }
-            }}
-          >
-            <div className="max-w-3xl mx-auto">
-              <div className="mb-4 pb-3 border-b border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                <span className="font-semibold text-slate-700">Audit Overlay Mode</span>
-                <span>Click any highlighted segment to open the fix box directly above or below it</span>
+          ) : (
+            <div
+              ref={previewContainerRef}
+              className="flex-1 p-6 overflow-y-auto bg-white text-slate-800 text-[15px] leading-relaxed relative"
+              onClick={() => {
+                if (overlayActiveIssue) {
+                  setOverlayActiveIssue(null);
+                  setOverlayTargetRect(null);
+                  onSelectIssue(null);
+                }
+              }}
+            >
+              <div className="max-w-4xl mx-auto">
+                <RenderHighlightedText
+                  text={content}
+                  issues={issues}
+                  selectedIssueId={selectedIssueId}
+                  onSelectIssue={(issue, rect) => {
+                    overlayClickRef.current = issue.id;
+                    onSelectIssue(issue.id);
+                    setOverlayActiveIssue(issue);
+                    setOverlayTargetRect(rect);
+                  }}
+                  onPhotoClick={(photo) => setActivePhoto(photo)}
+                />
               </div>
-              <RenderHighlightedText 
-                text={content} 
-                issues={issues} 
-                selectedIssueId={selectedIssueId} 
-                onSelectIssue={(issue, rect) => {
-                  onSelectIssue(issue.id);
-                  setOverlayActiveIssue(issue);
-                  setOverlayTargetRect(rect);
-                }}
-                onPhotoClick={(photo) => setActivePhoto(photo)}
-              />
             </div>
+          )}
+        </div>
+
+        {/* Fullscreen Slide-Over QA Drawer */}
+        {isFullscreen && showFullscreenDrawer && fullscreenIssuesDrawer && (
+          <div className="w-[360px] max-w-[90vw] border-l border-slate-200 bg-white h-full overflow-hidden shrink-0 flex flex-col shadow-xl">
+            {fullscreenIssuesDrawer}
           </div>
         )}
       </div>
@@ -811,7 +862,6 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
         />
       )}
 
-      {/* Document Photo High-Resolution Viewer Modal */}
       {activePhoto && (
         <DocumentPhotoViewer
           isOpen={!!activePhoto}
@@ -822,46 +872,29 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
         />
       )}
 
-      {/* Editor Footer / Document Statistics Bar */}
-      <div className="px-4 py-2 border-t border-slate-200 bg-slate-50 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4 select-none">
-        <div className="flex items-center gap-4 tabular-nums">
-          <div className="flex items-center gap-1.5" title="Total Words">
-            <FileText className="w-3.5 h-3.5 text-slate-400" />
-            <span className="font-semibold text-slate-700">{stats.wordCount.toLocaleString()}</span> words
-          </div>
-          <div className="flex items-center gap-1.5" title="Estimated Reading Time">
+      {/* Slim Bottom Stats Strip */}
+      <div className="px-3 py-1.5 border-t border-slate-200 bg-slate-50 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-3 select-none shrink-0">
+        <div className="flex items-center gap-3 tabular-nums">
+          <span>
+            <strong className="text-slate-700">{stats.wordCount.toLocaleString()}</strong> words
+          </span>
+          <span className="flex items-center gap-1">
             <Clock className="w-3.5 h-3.5 text-slate-400" />
-            <span>{stats.readingTimeMinutes} min read</span>
-          </div>
-          <div className="hidden sm:flex items-center gap-1.5" title="Readability Level">
-            <BookOpen className="w-3.5 h-3.5 text-slate-400" />
-            <span>{stats.readability.readingEase}</span>
-          </div>
-          {isQaScanning && (
-            <span className="text-blue-700 font-medium">Analyzing document...</span>
-          )}
+            <span>{stats.readingTimeMinutes} min</span>
+          </span>
+          {isQaScanning && <span className="text-blue-700 font-medium">Checking...</span>}
         </div>
 
-        <div className="flex items-center gap-3 tabular-nums">
-          <div className="flex items-center gap-1 text-[11px]">
-            <span className="w-2 h-2 rounded-full bg-rose-500" />
-            <span>{issues.filter(i => i.severity === 'critical').length} Critical</span>
-          </div>
-          <div className="flex items-center gap-1 text-[11px]">
-            <span className="w-2 h-2 rounded-full bg-amber-500" />
-            <span>{issues.filter(i => i.severity === 'warning').length} Warnings</span>
-          </div>
-          <div className="flex items-center gap-1 text-[11px]">
-            <span className="w-2 h-2 rounded-full bg-blue-500" />
-            <span>{issues.filter(i => i.severity === 'suggestion').length} Suggestions</span>
-          </div>
+        <div className="flex items-center gap-3 tabular-nums text-[11px]">
+          <span className="text-rose-700 font-medium">{issues.filter((i) => i.severity === 'critical').length} Critical</span>
+          <span className="text-amber-700 font-medium">{issues.filter((i) => i.severity === 'warning').length} Warnings</span>
+          <span className="text-blue-700 font-medium">{issues.filter((i) => i.severity === 'suggestion').length} Suggestions</span>
         </div>
       </div>
     </div>
   );
 };
 
-// Sub-component: Render text with clickable colored highlights for issues + support photo plates
 function RenderHighlightedText({
   text,
   issues,
@@ -872,10 +905,9 @@ function RenderHighlightedText({
   text: string;
   issues: QAIssue[];
   selectedIssueId: string | null;
-  onSelectIssue: (issue: QAIssue, rect: { top: number; bottom: number; left: number; right: number; width: number; height: number }) => void;
+  onSelectIssue: (issue: QAIssue, rect: TargetRectBox) => void;
   onPhotoClick: (photo: { src: string; alt: string; caption?: string }) => void;
 }) {
-  // Check if there are markdown images
   const lines = text.split('\n');
   const renderedLines: React.ReactNode[] = [];
   let charOffset = 0;
@@ -886,29 +918,23 @@ function RenderHighlightedText({
     const lineStart = charOffset;
     const lineEnd = charOffset + rawLine.length;
 
-    // Check for image
     const imgMatch = trimmed.match(/^!\[(.*?)\]\((.*?)\)$/);
     if (imgMatch) {
-      const alt = imgMatch[1] || 'Document Photo Evidence';
+      const alt = imgMatch[1] || 'Document Image';
       const src = imgMatch[2];
       renderedLines.push(
-        <div 
+        <div
           key={`preview-img-${idx}`}
           className="my-4 p-3 bg-slate-50 border border-slate-200 rounded-lg text-center cursor-pointer hover:border-blue-400 transition"
           onClick={(e) => {
             e.stopPropagation();
-            onPhotoClick({ src, alt, caption: 'Extracted Document Photo Plate' });
+            onPhotoClick({ src, alt });
           }}
         >
-          <img 
-            src={src} 
-            alt={alt} 
-            className="max-h-60 max-w-full rounded border border-slate-300 mx-auto shadow-xs" 
-            loading="lazy"
-          />
+          <img src={src} alt={alt} className="max-h-60 max-w-full rounded mx-auto" loading="lazy" />
           <div className="mt-2 text-xs text-slate-500 flex items-center justify-center gap-1.5">
             <ImageIcon className="w-3.5 h-3.5 text-blue-600" />
-            <span>{alt} (Click to inspect)</span>
+            <span>{alt}</span>
           </div>
         </div>
       );
@@ -916,9 +942,8 @@ function RenderHighlightedText({
       continue;
     }
 
-    // Filter issues in this line
     const lineIssues = issues.filter(
-      i => i.startOffset < lineEnd && i.endOffset > lineStart && i.startOffset < i.endOffset
+      (i) => i.startOffset < lineEnd && i.endOffset > lineStart && i.startOffset < i.endOffset
     );
 
     if (lineIssues.length === 0) {
@@ -928,7 +953,6 @@ function RenderHighlightedText({
         </div>
       );
     } else {
-      // Segment line
       const segments: React.ReactNode[] = [];
       let lastRel = 0;
       const sorted = [...lineIssues].sort((a, b) => a.startOffset - b.startOffset);
@@ -936,13 +960,9 @@ function RenderHighlightedText({
       for (const issue of sorted) {
         const relStart = Math.max(0, issue.startOffset - lineStart);
         const relEnd = Math.min(rawLine.length, issue.endOffset - lineStart);
-
         if (relStart < lastRel) continue;
-
         if (relStart > lastRel) {
-          segments.push(
-            <span key={`plain-${lastRel}`}>{rawLine.slice(lastRel, relStart)}</span>
-          );
+          segments.push(<span key={`plain-${lastRel}`}>{rawLine.slice(lastRel, relStart)}</span>);
         }
 
         const isSelected = issue.id === selectedIssueId;
@@ -969,22 +989,19 @@ function RenderHighlightedText({
                 height: rect.height,
               });
             }}
-            className={`px-1 py-0.5 mx-0.5 rounded cursor-pointer border border-dashed transition relative inline-block ${badgeColor} ${
-              isSelected ? 'ring-2 ring-blue-500 font-medium scale-105' : ''
+            className={`px-1 py-0.5 mx-0.5 rounded cursor-pointer border border-dashed transition inline-block ${badgeColor} ${
+              isSelected ? 'ring-2 ring-blue-600 font-medium' : ''
             }`}
-            title={`${issue.title}: ${issue.description} (Click to open fix box)`}
+            title={`${issue.title}: ${issue.description}`}
           >
             {rawLine.slice(relStart, relEnd)}
           </mark>
         );
-
         lastRel = relEnd;
       }
 
       if (lastRel < rawLine.length) {
-        segments.push(
-          <span key={`plain-end`}>{rawLine.slice(lastRel)}</span>
-        );
+        segments.push(<span key="plain-end">{rawLine.slice(lastRel)}</span>);
       }
 
       renderedLines.push(

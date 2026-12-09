@@ -69,12 +69,17 @@ import {
   deleteRecentWorkedFile, 
   clearAllRecentFiles 
 } from './services/recentFilesService';
-import { CheckCircle2, Loader2, FileText } from 'lucide-react';
+import { CheckCircle2, Loader2 } from 'lucide-react';
 import { 
   checkAIServerStatus, 
   runAIExtendedAudit, 
   AIServiceStatus 
 } from './services/aiAuditService';
+
+interface DocumentSnapshot {
+  content: string;
+  docxBuffer: ArrayBuffer | null;
+}
 
 export default function App() {
   // Initialize document state with realistic financial sample
@@ -83,8 +88,10 @@ export default function App() {
   const [isFileLoading, setIsFileLoading] = useState<boolean>(false);
   const [loadingMessage, setLoadingMessage] = useState<string>('Loading document...');
 
-  // History stack for Undo / Redo
-  const [history, setHistory] = useState<string[]>([SAMPLE_REPORTS[0].content]);
+  // Atomic history stack for Undo / Redo (preserves both content and authentic OpenXML docxBuffer)
+  const [history, setHistory] = useState<DocumentSnapshot[]>([
+    { content: SAMPLE_REPORTS[0].content, docxBuffer: null },
+  ]);
   const [historyIndex, setHistoryIndex] = useState<number>(0);
 
   // Configuration (persisted cleanly with custom dictionary)
@@ -110,8 +117,16 @@ export default function App() {
     }
   }, [ruleConfig]);
 
-  // Selected issue
+  // Selected issue & explicit jump trigger token
   const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
+  const [jumpRequestToken, setJumpRequestToken] = useState<number>(0);
+
+  // Strict formatting lock & workspace layout controls
+  const [strictFormatting, setStrictFormatting] = useState<boolean>(true);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(380);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const isResizingRef = useRef<boolean>(false);
 
   // UI modal state
   const [activeMobileTab, setActiveMobileTab] = useState<'editor' | 'qa'>('editor');
@@ -132,7 +147,7 @@ export default function App() {
   const [inPlacePatchSignal, setInPlacePatchSignal] = useState<DocxInPlacePatchSignal | null>(null);
   const patchTokenRef = useRef<number>(0);
 
-  // Track session resolution metrics for the visual progress bar
+  // Track session resolution metrics for auto-save history
   const [sessionResolvedCount, setSessionResolvedCount] = useState<number>(0);
   const [sessionBaselineTotal, setSessionBaselineTotal] = useState<number>(0);
 
@@ -261,22 +276,68 @@ export default function App() {
     }
   }, [issues, sessionBaselineTotal]);
 
-  // Push new state to history stack
-  const updateContentWithHistory = useCallback((newContent: string) => {
-    setContent(newContent);
-    setHistory((prev) => {
-      const sliced = prev.slice(0, historyIndex + 1);
-      return [...sliced, newContent];
-    });
-    setHistoryIndex((prev) => prev + 1);
-  }, [historyIndex]);
+  // Push atomic snapshot state to history stack
+  const updateSnapshotWithHistory = useCallback(
+    (newContent: string, nextBuffer: ArrayBuffer | null) => {
+      setContent(newContent);
+      setDocxBuffer(nextBuffer);
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIndex + 1);
+        return [...sliced, { content: newContent, docxBuffer: nextBuffer }];
+      });
+      setHistoryIndex((prev) => prev + 1);
+    },
+    [historyIndex]
+  );
 
-  // Undo / Redo handlers
+  // Push text change while retaining current docxBuffer
+  const updateContentWithHistory = useCallback(
+    (newContent: string) => {
+      updateSnapshotWithHistory(newContent, docxBuffer);
+    },
+    [updateSnapshotWithHistory, docxBuffer]
+  );
+
+  // Explicit jump-to-phrase handler (always triggers scroll & pulse even if same issue is clicked twice)
+  const handleJumpToIssue = useCallback((id: string | null) => {
+    setSelectedIssueId(id);
+    if (id) {
+      setJumpRequestToken((t) => t + 1);
+      setActiveMobileTab('editor');
+    }
+  }, []);
+
+  // Desktop draggable resizer for QA sidebar width
+  useEffect(() => {
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!isResizingRef.current) return;
+      const nextWidth = Math.min(620, Math.max(290, window.innerWidth - e.clientX - 16));
+      setSidebarWidth(nextWidth);
+    };
+    const handleMouseUp = () => {
+      if (isResizingRef.current) {
+        isResizingRef.current = false;
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+      }
+    };
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, []);
+
+  // Undo / Redo handlers (restore both content and authentic docxBuffer)
   const handleUndo = useCallback(() => {
     if (historyIndex > 0) {
       const newIdx = historyIndex - 1;
+      const snap = history[newIdx];
       setHistoryIndex(newIdx);
-      setContent(history[newIdx]);
+      setContent(snap.content);
+      setDocxBuffer(snap.docxBuffer);
+      setSelectedIssueId(null);
       showToast('Action undone');
     }
   }, [historyIndex, history]);
@@ -284,8 +345,11 @@ export default function App() {
   const handleRedo = useCallback(() => {
     if (historyIndex < history.length - 1) {
       const newIdx = historyIndex + 1;
+      const snap = history[newIdx];
       setHistoryIndex(newIdx);
-      setContent(history[newIdx]);
+      setContent(snap.content);
+      setDocxBuffer(snap.docxBuffer);
+      setSelectedIssueId(null);
       showToast('Action redone');
     }
   }, [historyIndex, history]);
@@ -332,7 +396,7 @@ export default function App() {
         setFilename(savedDraft.filename || 'Restored_Audit_Document.docx');
         if (savedDraft.headerText) setHeaderText(savedDraft.headerText);
         if (savedDraft.footerText) setFooterText(savedDraft.footerText);
-        setHistory([savedDraft.content]);
+        setHistory([{ content: savedDraft.content, docxBuffer: null }]);
         setHistoryIndex(0);
         setSessionResolvedCount(savedDraft.sessionResolvedCount || 0);
         setSessionBaselineTotal(savedDraft.sessionBaselineTotal || 0);
@@ -342,6 +406,11 @@ export default function App() {
           .then((storedBuf) => {
             if (storedBuf) {
               setDocxBuffer(storedBuf);
+              setHistory((prev) =>
+                prev.length === 1 && prev[0].content === savedDraft.content
+                  ? [{ ...prev[0], docxBuffer: storedBuf }]
+                  : prev
+              );
               return;
             }
             return createStandardDocxPackage(savedDraft.content, {
@@ -350,6 +419,11 @@ export default function App() {
               footerText: savedDraft.footerText,
             }).then((buf) => {
               setDocxBuffer(buf);
+              setHistory((prev) =>
+                prev.length === 1 && prev[0].content === savedDraft.content
+                  ? [{ ...prev[0], docxBuffer: buf }]
+                  : prev
+              );
             });
           })
           .catch(() => {});
@@ -380,6 +454,11 @@ export default function App() {
       footerText: "Chingham's DocuVerify Quality Assurance Engine",
     }).then((buf) => {
       setDocxBuffer(buf);
+      setHistory((prev) =>
+        prev.length === 1 && prev[0].content === SAMPLE_REPORTS[0].content
+          ? [{ ...prev[0], docxBuffer: buf }]
+          : prev
+      );
     }).catch(() => {});
   }, []);
 
@@ -425,7 +504,7 @@ export default function App() {
   const handleSelectSample = (sample: SampleReport) => {
     setContent(sample.content);
     setFilename(`${sample.id}.docx`);
-    setHistory([sample.content]);
+    setHistory([{ content: sample.content, docxBuffer: null }]);
     setHistoryIndex(0);
     setSelectedIssueId(null);
     setSessionResolvedCount(0);
@@ -438,6 +517,11 @@ export default function App() {
       footerText: "Chingham's DocuVerify Quality Assurance Engine",
     }).then((buf) => {
       setDocxBuffer(buf);
+      setHistory((prev) =>
+        prev.length === 1 && prev[0].content === sample.content
+          ? [{ ...prev[0], docxBuffer: buf }]
+          : prev
+      );
     }).catch(() => {
       setDocxBuffer(null);
     });
@@ -463,7 +547,7 @@ export default function App() {
     setFilename(file.filename);
     if (file.headerText) setHeaderText(file.headerText);
     if (file.footerText) setFooterText(file.footerText);
-    setHistory([file.content]);
+    setHistory([{ content: file.content, docxBuffer: null }]);
     setHistoryIndex(0);
     setSelectedIssueId(null);
     setSessionResolvedCount(file.resolvedCount || 0);
@@ -471,16 +555,19 @@ export default function App() {
 
     try {
       const storedBinary = await loadRecentFileDocxBuffer(file);
-      if (storedBinary) {
-        setDocxBuffer(storedBinary);
-      } else {
-        const generated = await createStandardDocxPackage(file.content, {
+      const nextBuf =
+        storedBinary ||
+        (await createStandardDocxPackage(file.content, {
           title: file.filename.replace(/\.[^/.]+$/, ''),
           headerText: file.headerText,
           footerText: file.footerText,
-        });
-        setDocxBuffer(generated);
-      }
+        }));
+      setDocxBuffer(nextBuf);
+      setHistory((prev) =>
+        prev.length === 1 && prev[0].content === file.content
+          ? [{ ...prev[0], docxBuffer: nextBuf }]
+          : prev
+      );
     } catch {
       // ignore fallback error
     }
@@ -496,7 +583,7 @@ export default function App() {
     setFilename(file.filename);
     if (file.headerText) setHeaderText(file.headerText);
     if (file.footerText) setFooterText(file.footerText);
-    setHistory([file.content]);
+    setHistory([{ content: file.content, docxBuffer: null }]);
     setHistoryIndex(0);
     setSelectedIssueId(null);
     // Reset resolution counters for a fresh audit pass
@@ -505,16 +592,19 @@ export default function App() {
 
     try {
       const storedBinary = await loadRecentFileDocxBuffer(file);
-      if (storedBinary) {
-        setDocxBuffer(storedBinary);
-      } else {
-        const generated = await createStandardDocxPackage(file.content, {
+      const nextBuf =
+        storedBinary ||
+        (await createStandardDocxPackage(file.content, {
           title: file.filename.replace(/\.[^/.]+$/, ''),
           headerText: file.headerText,
           footerText: file.footerText,
-        });
-        setDocxBuffer(generated);
-      }
+        }));
+      setDocxBuffer(nextBuf);
+      setHistory((prev) =>
+        prev.length === 1 && prev[0].content === file.content
+          ? [{ ...prev[0], docxBuffer: nextBuf }]
+          : prev
+      );
     } catch {
       // ignore fallback error
     }
@@ -568,19 +658,17 @@ export default function App() {
       setLoadingPercent(95);
       await new Promise(resolve => setTimeout(resolve, 30));
 
-      updateContentWithHistory(result.content);
+      const nextBuf = result.rawDocxBuffer || null;
+      setContent(result.content);
       setDebouncedContent(result.content);
+      setDocxBuffer(nextBuf);
+      setHistory([{ content: result.content, docxBuffer: nextBuf }]);
+      setHistoryIndex(0);
       setFilename(result.filename);
       setSelectedIssueId(null);
       setSessionResolvedCount(0);
       setSessionBaselineTotal(0);
 
-      // Preserve genuine DOCX buffer and images for authentic Word layout view and export
-      if (result.rawDocxBuffer) {
-        setDocxBuffer(result.rawDocxBuffer);
-      } else {
-        setDocxBuffer(null);
-      }
       if (result.images && result.images.length > 0) {
         setDocumentImages(result.images);
       } else {
@@ -609,12 +697,12 @@ export default function App() {
         format: result.format,
         headerText: result.headerText,
         footerText: result.footerText,
-        docxBuffer: result.rawDocxBuffer || null,
+        docxBuffer: nextBuf,
       });
       setRecentFiles(updated);
 
-      if (result.rawDocxBuffer) {
-        void saveAutoSaveDocxBinary(result.rawDocxBuffer);
+      if (nextBuf) {
+        void saveAutoSaveDocxBinary(nextBuf);
       }
 
       const headerInfo = result.headerText ? ' with original running headers/footers' : '';
@@ -632,7 +720,7 @@ export default function App() {
   // Apply single fix (patches OpenXML and live Word DOM in-place without wiping layout)
   const handleApplyIssue = async (issue: QAIssue) => {
     const updated = applySingleFix(content, issue);
-    updateContentWithHistory(updated);
+    let nextBuffer = docxBuffer;
     if (docxBuffer && issue.originalText && issue.suggestedText) {
       try {
         const replacements = [{
@@ -640,16 +728,17 @@ export default function App() {
           newText: issue.suggestedText,
         }];
         const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+        nextBuffer = patched;
         setInPlacePatchSignal({
           token: ++patchTokenRef.current,
           replacements,
           resultBuffer: patched,
         });
-        setDocxBuffer(patched);
       } catch (e) {
         console.warn('Could not patch docx buffer:', e);
       }
     }
+    updateSnapshotWithHistory(updated, nextBuffer);
     setSelectedIssueId(null);
     setSessionResolvedCount((prev) => prev + 1);
     showToast(`Applied fix: "${issue.suggestedText}"`);
@@ -659,7 +748,7 @@ export default function App() {
   const handleApplyManualFix = async (issue: QAIssue, customText: string) => {
     if (issue.startOffset >= 0 && issue.endOffset <= content.length) {
       const updated = content.slice(0, issue.startOffset) + customText + content.slice(issue.endOffset);
-      updateContentWithHistory(updated);
+      let nextBuffer = docxBuffer;
       if (docxBuffer && issue.originalText) {
         try {
           const replacements = [{
@@ -667,16 +756,17 @@ export default function App() {
             newText: customText,
           }];
           const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+          nextBuffer = patched;
           setInPlacePatchSignal({
             token: ++patchTokenRef.current,
             replacements,
             resultBuffer: patched,
           });
-          setDocxBuffer(patched);
         } catch (e) {
           console.warn('Could not patch docx buffer:', e);
         }
       }
+      updateSnapshotWithHistory(updated, nextBuffer);
       setSelectedIssueId(null);
       setSessionResolvedCount((prev) => prev + 1);
       showToast(`Applied manual edit: "${customText}"`);
@@ -721,23 +811,24 @@ export default function App() {
   const handleApplyAllVerified = async () => {
     const { updatedText, appliedCount, replacements } = applyAllVerifiedFixes(content, activeFilteredIssues);
     if (appliedCount > 0) {
-      updateContentWithHistory(updatedText);
+      let nextBuffer = docxBuffer;
       if (docxBuffer && replacements.length > 0) {
         try {
           const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+          nextBuffer = patched;
           setInPlacePatchSignal({
             token: ++patchTokenRef.current,
             replacements,
             resultBuffer: patched,
           });
-          setDocxBuffer(patched);
         } catch (e) {
           console.warn('Could not patch docx buffer:', e);
         }
       }
+      updateSnapshotWithHistory(updatedText, nextBuffer);
       setSelectedIssueId(null);
       setSessionResolvedCount((prev) => prev + appliedCount);
-      showToast(`Successfully auto-applied ${appliedCount} verified QA corrections!`);
+      showToast(`Applied ${appliedCount} verified corrections`);
     } else {
       showToast('No auto-applicable fixes remain in the document.');
     }
@@ -747,41 +838,28 @@ export default function App() {
   const handleApplyCategory = async (category: QACategory) => {
     const { updatedText, appliedCount, replacements } = applyCategoryFixes(content, activeFilteredIssues, category);
     if (appliedCount > 0) {
-      updateContentWithHistory(updatedText);
+      let nextBuffer = docxBuffer;
       if (docxBuffer && replacements.length > 0) {
         try {
           const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+          nextBuffer = patched;
           setInPlacePatchSignal({
             token: ++patchTokenRef.current,
             replacements,
             resultBuffer: patched,
           });
-          setDocxBuffer(patched);
         } catch (e) {
           console.warn('Could not patch docx buffer:', e);
         }
       }
+      updateSnapshotWithHistory(updatedText, nextBuffer);
       setSelectedIssueId(null);
       setSessionResolvedCount((prev) => prev + appliedCount);
-      showToast(`Applied ${appliedCount} ${category} corrections.`);
+      showToast(`Applied ${appliedCount} ${category} corrections`);
     } else {
       showToast(`No auto-applicable fixes found for ${category}.`);
     }
   };
-
-  // Calculate resolution progress metrics
-  const activeRemainingCount = activeFilteredIssues.filter(i => !i.ignored).length;
-  const effectiveTotalCount = Math.max(
-    sessionBaselineTotal, 
-    sessionResolvedCount + activeRemainingCount, 
-    activeRemainingCount
-  );
-  const effectiveResolvedCount = effectiveTotalCount > 0 
-    ? Math.max(0, effectiveTotalCount - activeRemainingCount) 
-    : 0;
-  const resolvedPercentage = effectiveTotalCount > 0 
-    ? Math.min(100, Math.round((effectiveResolvedCount / effectiveTotalCount) * 100))
-    : (activeRemainingCount === 0 ? 100 : 0);
 
   // -------------------------------------------------------------
   // MULTI-FORMAT EXPORT HANDLERS
@@ -844,8 +922,24 @@ export default function App() {
     );
   }
 
+  // Reusable QA Sidebar instance for main workspace and fullscreen drawer
+  const qaSidebarElement = (
+    <QASidebar
+      issues={activeFilteredIssues}
+      onApplyIssue={handleApplyIssue}
+      onIgnoreIssue={handleIgnoreIssue}
+      onApplyAllVerified={handleApplyAllVerified}
+      onApplyCategory={handleApplyCategory}
+      selectedIssueId={selectedIssueId}
+      onSelectIssue={handleJumpToIssue}
+      onTriggerAiScan={handleTriggerAiScan}
+      isAiScanning={isAiScanning}
+      onAddCustomDictionaryTerm={handleAddCustomDictionaryTerm}
+    />
+  );
+
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col font-['Plus_Jakarta_Sans',sans-serif]">
+    <div className="min-h-screen md:h-screen md:overflow-hidden bg-slate-100 flex flex-col font-['Plus_Jakarta_Sans',sans-serif]">
       {/* Top Navigation */}
       <Navbar
         filename={filename}
@@ -888,24 +982,29 @@ export default function App() {
         onOpenIntelligenceModal={() => setIntelligenceModalOpen(true)}
       />
 
-      {/* Main Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-4 md:p-6 grid grid-cols-1 md:grid-cols-12 gap-4 md:gap-6 min-h-[calc(100vh-4rem)]">
-        {/* Left / Primary: Document Editor Canvas */}
-        <div className={`md:col-span-7 lg:col-span-8 h-[calc(100vh-7rem)] flex flex-col ${
-          activeMobileTab === 'editor' ? 'block' : 'hidden md:flex'
-        }`}>
+      {/* Full-Viewport Expandable Main Workspace */}
+      <main className="flex-1 w-full px-3 sm:px-4 py-2.5 flex flex-col md:flex-row min-h-0 overflow-hidden gap-3 md:gap-0">
+        {/* Primary: Document Editor Canvas */}
+        <div
+          className={`flex-1 min-w-0 h-[calc(100vh-5rem)] md:h-full flex flex-col ${
+            activeMobileTab === 'editor' ? 'flex' : 'hidden md:flex'
+          }`}
+        >
           <DocumentEditor
             content={content}
             onChange={updateContentWithHistory}
             issues={activeFilteredIssues.filter(i => !i.ignored)}
             stats={stats}
             selectedIssueId={selectedIssueId}
+            jumpRequestToken={jumpRequestToken}
             onSelectIssue={setSelectedIssueId}
             headerText={headerText}
             footerText={footerText}
             docxBuffer={docxBuffer}
             onDocxBufferChange={setDocxBuffer}
+            onSnapshotUpdate={updateSnapshotWithHistory}
             inPlacePatchSignal={inPlacePatchSignal}
+            onTriggerInPlacePatch={setInPlacePatchSignal}
             images={documentImages}
             onOpenHeaderFooterModal={() => setHeaderFooterModalOpen(true)}
             onApplyFix={handleApplyIssue}
@@ -914,45 +1013,46 @@ export default function App() {
             onAddCustomDictionaryTerm={handleAddCustomDictionaryTerm}
             onOpenExportPreview={() => setExportModalOpen(true)}
             filename={filename}
-            onApplyAllVerified={handleApplyAllVerified}
-            onTriggerAiScan={handleTriggerAiScan}
-            isAiScanning={isAiScanning}
             isQaScanning={isQaScanning}
-            canUndo={historyIndex > 0}
-            canRedo={historyIndex < history.length - 1}
-            onUndo={handleUndo}
-            onRedo={handleRedo}
-            onOpenIntelligenceModal={() => setIntelligenceModalOpen(true)}
+            strictFormatting={strictFormatting}
+            onToggleStrictFormatting={() => setStrictFormatting((prev) => !prev)}
+            isSidebarCollapsed={isSidebarCollapsed}
+            onToggleSidebar={() => setIsSidebarCollapsed((prev) => !prev)}
+            isFullscreen={isFullscreen}
+            onToggleFullscreen={() => setIsFullscreen((prev) => !prev)}
+            fullscreenIssuesDrawer={qaSidebarElement}
           />
         </div>
 
-        {/* Right / Secondary: QA Audit Verification Center */}
-        <div className={`md:col-span-5 lg:col-span-4 h-[calc(100vh-7rem)] flex flex-col ${
-          activeMobileTab === 'qa' ? 'block' : 'hidden md:flex'
-        }`}>
-          <QASidebar
-            issues={activeFilteredIssues}
-            onApplyIssue={handleApplyIssue}
-            onIgnoreIssue={handleIgnoreIssue}
-            onApplyAllVerified={handleApplyAllVerified}
-            onApplyCategory={handleApplyCategory}
-            selectedIssueId={selectedIssueId}
-            onSelectIssue={(id) => {
-              setSelectedIssueId(id);
-              if (id) {
-                setActiveMobileTab('editor');
-              }
+        {/* Desktop Draggable Resizer */}
+        {!isSidebarCollapsed && (
+          <div
+            onMouseDown={(e) => {
+              e.preventDefault();
+              isResizingRef.current = true;
+              document.body.style.cursor = 'col-resize';
+              document.body.style.userSelect = 'none';
             }}
-            resolvedCount={effectiveResolvedCount}
-            totalIssuesCount={effectiveTotalCount}
-            resolvedPercentage={resolvedPercentage}
-            deepScanActive={ruleConfig.deepScan}
-            onTriggerAiScan={handleTriggerAiScan}
-            isAiScanning={isAiScanning}
-            aiAvailable={aiStatus?.available ?? true}
-            onAddCustomDictionaryTerm={handleAddCustomDictionaryTerm}
-          />
-        </div>
+            title="Drag to resize panels"
+            className="hidden md:flex w-3 shrink-0 cursor-col-resize items-center justify-center group select-none"
+          >
+            <div className="w-1 h-12 rounded-full bg-slate-300 group-hover:bg-blue-500 transition-colors" />
+          </div>
+        )}
+
+        {/* Secondary: QA Issues Panel */}
+        {!isSidebarCollapsed && (
+          <div
+            className={`w-full md:w-[var(--qa-sidebar-w)] md:shrink-0 h-[calc(100vh-5rem)] md:h-full flex flex-col ${
+              activeMobileTab === 'qa' ? 'flex' : 'hidden md:flex'
+            }`}
+            ref={(el) => {
+              if (el) el.style.setProperty('--qa-sidebar-w', `${sidebarWidth}px`);
+            }}
+          >
+            {qaSidebarElement}
+          </div>
+        )}
       </main>
 
       {/* Toast Notification */}
@@ -978,8 +1078,7 @@ export default function App() {
         onPrintCertificate={handlePrintCertificate}
         onExportWord={handleExportWord}
         onSelectIssue={(issueId) => {
-          setSelectedIssueId(issueId);
-          setActiveMobileTab('editor');
+          handleJumpToIssue(issueId);
           showToast('Jumped to issue in document');
         }}
         content={content}
@@ -1002,9 +1101,10 @@ export default function App() {
             (i.startOffset >= start && i.startOffset <= end)
           );
           if (matchingIssue) {
-            setSelectedIssueId(matchingIssue.id);
+            handleJumpToIssue(matchingIssue.id);
+          } else {
+            setActiveMobileTab('editor');
           }
-          setActiveMobileTab('editor');
           setMetricModalOpen(false);
           showToast('Jumped to metric in document');
         }}
@@ -1112,8 +1212,7 @@ export default function App() {
         stats={stats}
         issues={activeFilteredIssues}
         onSelectIssue={(id) => {
-          setSelectedIssueId(id);
-          setActiveMobileTab('editor');
+          handleJumpToIssue(id);
         }}
         onApplyFix={handleApplyIssue}
       />
