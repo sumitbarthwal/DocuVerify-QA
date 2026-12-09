@@ -146,7 +146,11 @@ export default function App() {
   const [intelligenceModalOpen, setIntelligenceModalOpen] = useState<boolean>(false);
   const [isTaskpaneMode, setIsTaskpaneMode] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
-      return window.location.search.includes('taskpane') || window.location.search.includes('addin');
+      return (
+        window.location.pathname.toLowerCase().includes('taskpane') ||
+        window.location.search.includes('taskpane') ||
+        window.location.search.includes('addin')
+      );
     }
     return false;
   });

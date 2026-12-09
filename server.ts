@@ -125,7 +125,26 @@ async function startServer() {
   // NATIVE EDITOR ADD-IN & MANIFEST ENDPOINTS
   // Microsoft Word Office.js, Adobe Acrobat & Google Docs
   // -------------------------------------------------------------
+  const setOfficeCorsHeaders = (res: express.Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Cache-Control', 'no-cache');
+  };
+
+  app.use(['/manifest.xml', '/office-manifest.xml', '/api/addin', '/addin-icon-16.png', '/addin-icon-32.png', '/addin-icon-64.png', '/addin-icon-80.png', '/taskpane.html'], (req, res, next) => {
+    setOfficeCorsHeaders(res);
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
   const resolveHostUrl = (req: express.Request) => {
+    const requestedBase = typeof req.query.baseUrl === 'string' ? req.query.baseUrl.trim() : '';
+    if (requestedBase && /^https?:\/\//i.test(requestedBase)) {
+      return requestedBase;
+    }
     const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
     const host = req.get('host') || 'localhost:3000';
     const isLocal = /^(localhost|127\.0\.0\.1)(:|$)/i.test(host);

@@ -1,30 +1,44 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { 
   X, 
   Download, 
   Copy, 
   Check, 
-  ExternalLink, 
   FileText, 
   FileSpreadsheet, 
   Printer, 
-  Sparkles, 
   CheckCircle2, 
-  AlertCircle, 
+  AlertTriangle,
+  XCircle,
   Monitor, 
   Laptop, 
   Globe, 
   ShieldCheck, 
   Zap,
-  Play
+  Play,
+  RotateCcw
 } from 'lucide-react';
-import { generateOfficeManifestXml, generateAcrobatScript, generateGoogleDocsScript } from '../services/officeAddinService';
+import {
+  generateOfficeManifestXml,
+  generateAcrobatScript,
+  generateGoogleDocsScript,
+  normalizeOfficeAddinBaseUrl,
+  validateOfficeManifestConfig,
+} from '../services/officeAddinService';
 
 interface NativeAddinModalProps {
   isOpen: boolean;
   onClose: () => void;
   onLaunchWordSimulator: () => void;
   onLaunchLiveTaskpane?: () => void;
+}
+
+function getDefaultHostBaseUrl(): string {
+  if (typeof window === 'undefined') return 'https://localhost:3000';
+  const pathPrefix = window.location.pathname
+    .replace(/\/(index\.html|taskpane\.html)$/i, '')
+    .replace(/\/+$/, '');
+  return `${window.location.origin}${pathPrefix}`;
 }
 
 export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
@@ -35,11 +49,36 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'word' | 'excel' | 'acrobat' | 'gdocs'>('word');
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedMacCmd, setCopiedMacCmd] = useState(false);
+  const [customBaseUrl, setCustomBaseUrl] = useState<string>(() => getDefaultHostBaseUrl());
+
+  const validation = useMemo(() => validateOfficeManifestConfig(customBaseUrl), [customBaseUrl]);
+  const normalizedBaseUrl = validation.normalizedUrl;
+
+  const isAiStudioDevHost = useMemo(() => {
+    try {
+      return new URL(normalizedBaseUrl).hostname.toLowerCase().startsWith('ais-dev-');
+    } catch {
+      return false;
+    }
+  }, [normalizedBaseUrl]);
+
+  const suggestedSharedUrl = useMemo(() => {
+    try {
+      const parsed = new URL(normalizedBaseUrl);
+      if (parsed.hostname.toLowerCase().startsWith('ais-dev-')) {
+        parsed.hostname = parsed.hostname.replace(/^ais-dev-/i, 'ais-pre-');
+        return parsed.toString().replace(/\/+$/, '');
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    return null;
+  }, [normalizedBaseUrl]);
 
   if (!isOpen) return null;
 
-  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000';
-  const manifestUrl = `${currentOrigin}/manifest.xml`;
+  const manifestUrl = `${normalizedBaseUrl}/manifest.xml`;
 
   const handleCopyManifestUrl = () => {
     navigator.clipboard.writeText(manifestUrl);
@@ -47,9 +86,16 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
     setTimeout(() => setCopiedUrl(false), 2000);
   };
 
+  const handleCopyMacWefCommand = () => {
+    const cmd = 'mkdir -p ~/Library/Containers/com.microsoft.Word/Data/Documents/wef && cp ~/Downloads/DocuVerify_Word_Manifest.xml ~/Library/Containers/com.microsoft.Word/Data/Documents/wef/';
+    navigator.clipboard.writeText(cmd);
+    setCopiedMacCmd(true);
+    setTimeout(() => setCopiedMacCmd(false), 2000);
+  };
+
   const handleDownloadWordManifest = () => {
-    const xml = generateOfficeManifestXml(currentOrigin);
-    const blob = new Blob([xml], { type: 'application/xml' });
+    const xml = generateOfficeManifestXml(normalizedBaseUrl);
+    const blob = new Blob([xml], { type: 'application/xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -61,7 +107,7 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
   };
 
   const handleDownloadAcrobatScript = () => {
-    const js = generateAcrobatScript(currentOrigin);
+    const js = generateAcrobatScript(normalizedBaseUrl);
     const blob = new Blob([js], { type: 'application/javascript' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -74,7 +120,7 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
   };
 
   const handleDownloadGoogleDocsScript = () => {
-    const gs = generateGoogleDocsScript(currentOrigin);
+    const gs = generateGoogleDocsScript(normalizedBaseUrl);
     const blob = new Blob([gs], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -194,7 +240,7 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
         <div className="p-6 overflow-y-auto flex-1 space-y-6">
           {/* TAB 1: MICROSOFT WORD */}
           {activeTab === 'word' && (
-            <div className="space-y-6">
+            <div className="space-y-5">
               {/* Feature Highlights Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div className="p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl">
@@ -220,45 +266,106 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
                 <div className="p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl">
                   <div className="flex items-center gap-2 text-blue-900 font-bold text-xs">
                     <CheckCircle2 className="w-4 h-4 text-blue-600" />
-                    <span>Gemini AI &amp; Custom Dictionary</span>
+                    <span>Home Ribbon + Taskpane.html</span>
                   </div>
                   <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                    Includes Gemini 4 Flash deep audit, strict assurance presets, and persistent custom ignored terms right inside the Word taskpane.
+                    Adds DocuVerify QA directly to Microsoft Word&apos;s Home ribbon with dedicated <code className="font-mono text-[10px]">taskpane.html</code> Office.js bootstrap.
                   </p>
                 </div>
               </div>
 
-              {/* Action Bar: Download & Copy Manifest */}
-              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-3">
-                <div>
-                  <h4 className="text-xs font-bold text-slate-800">Microsoft Word Add-in Manifest v2.0 (.xml)</h4>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    HTTPS-normalized XML with PNG ribbon icons and WordApi requirements, pre-configured for this workspace
-                  </p>
+              {/* Add-in Hosting Base URL + Pre-Flight Checker */}
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-800">1. Add-in Hosting URL &amp; Pre-Flight Check</h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Microsoft Word fetches <code className="font-mono text-[10px]">/taskpane.html</code> and PNG icons from this public HTTPS URL.
+                    </p>
+                  </div>
+                  {isAiStudioDevHost && suggestedSharedUrl && (
+                    <button
+                      onClick={() => setCustomBaseUrl(suggestedSharedUrl)}
+                      className="shrink-0 px-2.5 py-1 bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 rounded-lg text-[11px] font-bold transition cursor-pointer"
+                    >
+                      Use Public Shared URL (ais-pre-...)
+                    </button>
+                  )}
                 </div>
-                <div className="flex items-center gap-2 w-full sm:w-auto">
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={customBaseUrl}
+                    onChange={(e) => setCustomBaseUrl(e.target.value)}
+                    placeholder="https://your-published-app-url.example.com"
+                    className="flex-1 px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
                   <button
-                    onClick={handleCopyManifestUrl}
-                    className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold rounded-lg transition"
-                    title="Copy direct manifest URL for deployment"
+                    onClick={() => setCustomBaseUrl(getDefaultHostBaseUrl())}
+                    className="p-2 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-slate-600 transition cursor-pointer"
+                    title="Reset to current window URL"
                   >
-                    {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
-                    <span>{copiedUrl ? 'Copied URL!' : 'Copy Manifest URL'}</span>
+                    <RotateCcw className="w-3.5 h-3.5" />
                   </button>
-                  <button
-                    onClick={handleDownloadWordManifest}
-                    className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg shadow-xs transition"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download manifest.xml</span>
-                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5">
+                  {validation.checks.map((chk) => (
+                    <div
+                      key={chk.id}
+                      className={`px-3 py-2 rounded-lg border text-[11px] flex items-start gap-2 ${
+                        chk.status === 'pass'
+                          ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                          : chk.status === 'warn'
+                          ? 'bg-amber-50 border-amber-200 text-amber-950'
+                          : 'bg-rose-50 border-rose-200 text-rose-900'
+                      }`}
+                    >
+                      {chk.status === 'pass' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                      ) : chk.status === 'warn' ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                      )}
+                      <div>
+                        <span className="font-bold">{chk.label}: </span>
+                        <span>{chk.detail}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Download & Copy Manifest Bar */}
+                <div className="pt-2 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="text-[11px] text-slate-600 truncate max-w-full">
+                    Target Taskpane: <code className="font-mono text-blue-700">{normalizeOfficeAddinBaseUrl(normalizedBaseUrl)}/taskpane.html</code>
+                  </div>
+                  <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
+                    <button
+                      onClick={handleCopyManifestUrl}
+                      className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold rounded-lg transition cursor-pointer"
+                      title="Copy direct manifest URL"
+                    >
+                      {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
+                      <span>{copiedUrl ? 'Copied URL!' : 'Copy Manifest URL'}</span>
+                    </button>
+                    <button
+                      onClick={handleDownloadWordManifest}
+                      className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg shadow-xs transition cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download manifest.xml</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
               {/* Step-by-Step Installation Guides */}
               <div className="space-y-4">
                 <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  How to Sideload &amp; Install into Microsoft Word
+                  2. How to Sideload &amp; Install into Microsoft Word
                 </h4>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -269,16 +376,16 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
                         <Globe className="w-4 h-4" />
                       </div>
                       <div>
-                        <h5 className="text-xs font-bold text-slate-800">Option 1: Word for the Web (Office 365)</h5>
-                        <p className="text-[10px] text-slate-500">Fastest — No installation permissions required</p>
+                        <h5 className="text-xs font-bold text-slate-800">Option 1: Word for the Web (Fastest)</h5>
+                        <p className="text-[10px] text-slate-500">Works on Windows, Mac &amp; Linux — zero registry/share setup</p>
                       </div>
                     </div>
                     <ol className="text-xs text-slate-600 space-y-2 list-decimal list-inside pl-1">
-                      <li>Open any document in <strong className="text-slate-800">Word Online (office.com)</strong>.</li>
-                      <li>Click the <strong className="text-slate-800">Insert</strong> tab in the ribbon &gt; <strong className="text-slate-800">Add-ins</strong> (or "More Add-ins").</li>
-                      <li>In the Office Add-ins dialog, select <strong className="text-slate-800">My Add-ins</strong> &gt; <strong className="text-slate-800">Upload My Add-in</strong>.</li>
-                      <li>Choose the downloaded <code className="bg-slate-100 px-1 py-0.5 rounded text-blue-700 font-mono text-[11px]">DocuVerify_Word_Manifest.xml</code>.</li>
-                      <li>Click <strong className="text-slate-800">Upload</strong>. The "DocuVerify QA" button will dock in your ribbon and open the taskpane!</li>
+                      <li>Make sure the Hosting URL above is your public HTTPS URL (publish this app or deploy to GitHub Pages first—Word rejects private <code className="font-mono text-[10px]">ais-dev-</code> or <code className="font-mono text-[10px]">http://localhost</code> URLs).</li>
+                      <li>Open any document in <strong className="text-slate-800">Word on the Web (word.cloud.microsoft / office.com)</strong>.</li>
+                      <li>Click <strong className="text-slate-800">Home &gt; Add-ins</strong> (or <strong className="text-slate-800">More Add-ins</strong>) &gt; <strong className="text-slate-800">My Add-ins</strong> &gt; <strong className="text-slate-800">Upload My Add-in</strong>.</li>
+                      <li>Select <code className="bg-slate-100 px-1 py-0.5 rounded text-blue-700 font-mono text-[11px]">DocuVerify_Word_Manifest.xml</code> and click <strong className="text-slate-800">Upload</strong>.</li>
+                      <li>Open the <strong className="text-slate-800">Home</strong> tab &gt; <strong className="text-slate-800">Open QA Taskpane</strong>!</li>
                     </ol>
                   </div>
 
@@ -289,18 +396,34 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
                         <Laptop className="w-4 h-4" />
                       </div>
                       <div>
-                        <h5 className="text-xs font-bold text-slate-800">Option 2: Microsoft Word Desktop</h5>
-                        <p className="text-[10px] text-slate-500">Windows 10/11 &amp; macOS Office 2019/2021/365</p>
+                        <h5 className="text-xs font-bold text-slate-800">Option 2: Microsoft Word Desktop (Win / Mac)</h5>
+                        <p className="text-[10px] text-slate-500">Requires Network Share (Windows) or WEF folder (macOS)</p>
                       </div>
                     </div>
-                    <ol className="text-xs text-slate-600 space-y-2 list-decimal list-inside pl-1">
-                      <li>In Word Desktop, open <strong className="text-slate-800">File &gt; Options &gt; Trust Center &gt; Trust Center Settings</strong>.</li>
-                      <li>Select <strong className="text-slate-800">Trusted Add-in Catalogs</strong>.</li>
-                      <li>Add your local folder containing <code className="bg-slate-100 px-1 py-0.5 rounded text-indigo-700 font-mono text-[11px]">manifest.xml</code> as a trusted share.</li>
-                      <li>Restart Word, go to <strong className="text-slate-800">Insert &gt; My Add-ins &gt; Shared Folder</strong>.</li>
-                      <li>Click <strong className="text-slate-800">DocuVerify QA Assistant</strong> to launch the native taskpane!</li>
-                    </ol>
+                    <div className="text-xs text-slate-600 space-y-2.5">
+                      <div>
+                        <p className="font-bold text-slate-800 text-[11px]">Windows:</p>
+                        <p className="text-[11px] leading-relaxed">
+                          Modern Word blocks local <code className="font-mono text-[10px]">C:\</code> paths. Right-click your manifest folder &gt; <em>Properties &gt; Sharing &gt; Share</em> to get a network path (<code className="font-mono text-[10px]">\\YOUR-PC\Share</code>), add that network path under <strong>File &gt; Options &gt; Trust Center &gt; Trusted Add-in Catalogs</strong> (check <em>Show in Menu</em>), restart Word, then go to <strong>Home &gt; Add-ins &gt; Shared Folder</strong>.
+                        </p>
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <p className="font-bold text-slate-800 text-[11px]">macOS:</p>
+                          <button
+                            onClick={handleCopyMacWefCommand}
+                            className="text-[10px] text-indigo-600 hover:underline font-semibold cursor-pointer"
+                          >
+                            {copiedMacCmd ? 'Copied!' : 'Copy Terminal Command'}
+                          </button>
+                        </div>
+                        <p className="text-[11px] leading-relaxed">
+                          Copy the XML into <code className="bg-slate-100 px-1 py-0.5 rounded font-mono text-[10px]">~/Library/Containers/com.microsoft.Word/Data/Documents/wef/</code>, restart Word, and open <strong>Home &gt; Add-ins &gt; Developer Add-ins</strong>.
+                        </p>
+                      </div>
+                    </div>
                   </div>
+
                   {/* Method C: Microsoft 365 Admin Center */}
                   <div className="md:col-span-2 p-4 border border-indigo-200 rounded-xl bg-indigo-50/40 space-y-2">
                     <div className="flex items-center gap-2">
@@ -308,7 +431,7 @@ export const NativeAddinModal: React.FC<NativeAddinModalProps> = ({
                       <h5 className="text-xs font-bold text-indigo-950">Option 3: Organization-Wide Deployment (Microsoft 365 Admin Center)</h5>
                     </div>
                     <p className="text-xs text-slate-600 leading-relaxed">
-                      In <strong className="text-slate-800">Microsoft 365 Admin Center &gt; Settings &gt; Integrated Apps &gt; Upload custom apps</strong>, choose <em>Office Add-in</em> and upload <code className="bg-white px-1 py-0.5 rounded border border-indigo-100 text-indigo-700 font-mono text-[11px]">DocuVerify_Word_Manifest.xml</code> (or paste the HTTPS manifest URL) to roll out the <strong>DocuVerify QA</strong> ribbon tab to all Microsoft Word users.
+                      In <strong className="text-slate-800">Microsoft 365 Admin Center &gt; Settings &gt; Integrated Apps &gt; Upload custom apps</strong>, choose <em>Office Add-in</em> and upload <code className="bg-white px-1 py-0.5 rounded border border-indigo-100 text-indigo-700 font-mono text-[11px]">DocuVerify_Word_Manifest.xml</code> (or paste the HTTPS manifest URL) to roll out the <strong>DocuVerify QA</strong> button onto every user&apos;s Word Home ribbon.
                     </p>
                   </div>
                 </div>

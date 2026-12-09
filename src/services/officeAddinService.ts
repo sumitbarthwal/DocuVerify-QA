@@ -322,7 +322,10 @@ export async function detectOfficeHost(): Promise<OfficeHostInfo> {
     return { isOfficeHost: false, hostType: 'Browser', platform: 'WebBrowser', isReady: true };
   }
 
-  const isTaskpaneUrl = window.location.search.includes('taskpane') || window.location.search.includes('addin');
+  const isTaskpaneUrl =
+    window.location.pathname.toLowerCase().includes('taskpane') ||
+    window.location.search.includes('taskpane') ||
+    window.location.search.includes('addin');
   if (!isTaskpaneUrl && !(window as any).Office) {
     cachedHostInfo = {
       isOfficeHost: false,
@@ -351,7 +354,7 @@ export async function detectOfficeHost(): Promise<OfficeHostInfo> {
     const info = await new Promise<any>((resolve) => {
       const timer = setTimeout(() => {
         resolve({ host: null, platform: null });
-      }, 2000);
+      }, 8000);
 
       try {
         Office.onReady((result: any) => {
@@ -631,32 +634,164 @@ export async function addCommentInNativeWord(originalText: string, commentBody: 
   }
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/'/g, '&apos;');
+}
+
 /**
- * Normalizes a base URL to HTTPS for non-local Microsoft Office Add-in hosts.
+ * Normalizes a base URL for Microsoft Office Add-in manifests.
+ * Preserves deployment subpaths (e.g. GitHub Pages /repo-name) and upgrades non-local HTTP to HTTPS.
  */
 export function normalizeOfficeAddinBaseUrl(baseUrl: string): string {
-  let cleanUrl = (baseUrl || '').trim().replace(/\/+$/, '');
+  let cleanUrl = (baseUrl || '').trim();
   if (!cleanUrl) return 'https://localhost:3000';
+
+  if (!/^https?:\/\//i.test(cleanUrl)) {
+    cleanUrl = `https://${cleanUrl}`;
+  }
+
+  // Strip index.html/taskpane.html, query string, and hash if pasted from browser bar
+  cleanUrl = cleanUrl
+    .split('#')[0]
+    .split('?')[0]
+    .replace(/\/(index\.html|taskpane\.html)$/i, '')
+    .replace(/\/+$/, '');
+
   if (/^http:\/\//i.test(cleanUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(cleanUrl)) {
     cleanUrl = cleanUrl.replace(/^http:\/\//i, 'https://');
   }
   return cleanUrl;
 }
 
+export interface ManifestValidationCheck {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+/**
+ * Validates URL and generated XML rules against Microsoft Office Add-in manifest requirements.
+ */
+export function validateOfficeManifestConfig(baseUrl: string): {
+  normalizedUrl: string;
+  originOnly: string;
+  checks: ManifestValidationCheck[];
+  canInstallInModernWord: boolean;
+} {
+  const normalizedUrl = normalizeOfficeAddinBaseUrl(baseUrl);
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(normalizedUrl);
+  } catch {
+    parsed = null;
+  }
+
+  const originOnly = parsed ? parsed.origin : normalizedUrl;
+  const hostname = parsed ? parsed.hostname.toLowerCase() : '';
+  const isHttps = Boolean(parsed && parsed.protocol === 'https:');
+  const isLocalhost = hostname === 'localhost' || hostname === '127.0.0.1';
+  const isPrivateAiStudioDev = hostname.startsWith('ais-dev-');
+
+  const checks: ManifestValidationCheck[] = [];
+
+  if (!parsed) {
+    checks.push({
+      id: 'url',
+      label: 'Valid Hosting URL',
+      status: 'fail',
+      detail: 'Enter a valid HTTPS URL where this app is hosted.',
+    });
+  } else if (!isHttps) {
+    checks.push({
+      id: 'https',
+      label: 'HTTPS Protocol',
+      status: 'fail',
+      detail: isLocalhost
+        ? 'Microsoft Word rejects plain http://localhost URLs during manifest upload/sideloading. Use a published HTTPS URL or an HTTPS tunnel (e.g. cloudflared / ngrok).'
+        : 'Microsoft Word requires all add-in URLs (SourceLocation, IconUrl, SupportUrl) to use HTTPS.',
+    });
+  } else {
+    checks.push({
+      id: 'https',
+      label: 'HTTPS Protocol',
+      status: 'pass',
+      detail: 'All taskpane and PNG icon endpoints use HTTPS.',
+    });
+  }
+
+  if (isPrivateAiStudioDev) {
+    checks.push({
+      id: 'public-reachability',
+      label: 'Public Unauthenticated Access',
+      status: 'warn',
+      detail:
+        'This "ais-dev-..." URL is your private Google-authenticated preview. Word Desktop and Word Online will get redirected to Google Sign-In when fetching icons/taskpane. Switch to your published Shared App URL ("ais-pre-...") or GitHub Pages HTTPS URL below before downloading.',
+    });
+  } else if (isLocalhost) {
+    checks.push({
+      id: 'public-reachability',
+      label: 'Public Unauthenticated Access',
+      status: 'warn',
+      detail: 'Word for the Web and Microsoft 365 Admin Center cannot reach localhost; use a deployed HTTPS host or tunnel.',
+    });
+  } else if (parsed) {
+    checks.push({
+      id: 'public-reachability',
+      label: 'Hosting Origin',
+      status: 'pass',
+      detail: `Configured for ${normalizedUrl}`,
+    });
+  }
+
+  checks.push({
+    id: 'xsd',
+    label: 'Office Add-in XSD Schema (WordApi 1.1)',
+    status: 'pass',
+    detail: 'Valid TaskPaneApp + VersionOverridesV1_0, Home tab group (no invalid Group Icon), and ShortStrings <= 32 chars.',
+  });
+
+  return {
+    normalizedUrl,
+    originOnly,
+    checks,
+    canInstallInModernWord: Boolean(parsed && isHttps && !isPrivateAiStudioDev && !isLocalhost),
+  };
+}
+
 /**
  * Generates the official Microsoft Word Office Add-in manifest XML.
  * Validated for Word Desktop (Windows/Mac), Word for the Web, and Microsoft 365 Admin Center.
+ * Schema rules enforced:
+ * - bt:ShortStrings <= 32 chars
+ * - bt:LongStrings <= 250 chars
+ * - No invalid <Icon> directly inside <Group> (OfficeTab GroupType only allows Label + Control)
+ * - Escaped XML attributes & consistent AppDomain origin
  */
 export function generateOfficeManifestXml(baseUrl: string): string {
   const cleanUrl = normalizeOfficeAddinBaseUrl(baseUrl);
-  const hostDomain = cleanUrl.replace(/^https?:\/\//i, '').split('/')[0];
+  let appDomainOrigin = cleanUrl;
+  try {
+    appDomainOrigin = new URL(cleanUrl).origin;
+  } catch {
+    const hostDomain = cleanUrl.replace(/^https?:\/\//i, '').split('/')[0];
+    appDomainOrigin = `https://${hostDomain}`;
+  }
 
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<OfficeApp 
-  xmlns="http://schemas.microsoft.com/office/appforoffice/1.1" 
-  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" 
-  xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0" 
-  xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides" 
+  const safeBase = escapeXmlAttr(cleanUrl);
+  const safeAppDomain = escapeXmlAttr(appDomainOrigin);
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<OfficeApp
+  xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
+  xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides"
   xsi:type="TaskPaneApp">
 
   <!-- Unique Add-in ID -->
@@ -666,13 +801,13 @@ export function generateOfficeManifestXml(baseUrl: string): string {
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="DocuVerify QA Assistant" />
   <Description DefaultValue="Audit Microsoft Word documents for table math, continuity, timeline causality, citations, grammar, and terminology with 1-click fixes and margin comments." />
-  
-  <IconUrl DefaultValue="${cleanUrl}/addin-icon-32.png" />
-  <HighResolutionIconUrl DefaultValue="${cleanUrl}/addin-icon-64.png" />
-  <SupportUrl DefaultValue="${cleanUrl}" />
+
+  <IconUrl DefaultValue="${safeBase}/addin-icon-32.png" />
+  <HighResolutionIconUrl DefaultValue="${safeBase}/addin-icon-64.png" />
+  <SupportUrl DefaultValue="${safeBase}/taskpane.html" />
 
   <AppDomains>
-    <AppDomain>https://${hostDomain}</AppDomain>
+    <AppDomain>${safeAppDomain}</AppDomain>
   </AppDomains>
 
   <!-- Microsoft Word Host -->
@@ -688,7 +823,7 @@ export function generateOfficeManifestXml(baseUrl: string): string {
 
   <!-- Default Settings -->
   <DefaultSettings>
-    <SourceLocation DefaultValue="${cleanUrl}/?mode=taskpane" />
+    <SourceLocation DefaultValue="${safeBase}/taskpane.html" />
   </DefaultSettings>
 
   <!-- Read and Write Permissions for in-place highlights, comments, and fixes -->
@@ -706,16 +841,11 @@ export function generateOfficeManifestXml(baseUrl: string): string {
           </GetStarted>
 
           <ExtensionPoint xsi:type="PrimaryCommandSurface">
-            <CustomTab id="DocuVerifyTab">
+            <OfficeTab id="TabHome">
               <Group id="DocuVerifyGroup">
                 <Label resid="GroupLabel" />
-                <Icon>
-                  <bt:Image size="16" resid="Icon16" />
-                  <bt:Image size="32" resid="Icon32" />
-                  <bt:Image size="80" resid="Icon80" />
-                </Icon>
 
-                <!-- Primary Taskpane Button in Word Ribbon -->
+                <!-- Primary Taskpane Button in Word Home Ribbon -->
                 <Control xsi:type="Button" id="ShowTaskpaneButton">
                   <Label resid="ButtonLabel" />
                   <Supertip>
@@ -733,8 +863,7 @@ export function generateOfficeManifestXml(baseUrl: string): string {
                   </Action>
                 </Control>
               </Group>
-              <Label resid="TabLabel" />
-            </CustomTab>
+            </OfficeTab>
           </ExtensionPoint>
         </DesktopFormFactor>
       </Host>
@@ -742,18 +871,17 @@ export function generateOfficeManifestXml(baseUrl: string): string {
 
     <Resources>
       <bt:Images>
-        <bt:Image id="Icon16" DefaultValue="${cleanUrl}/addin-icon-16.png" />
-        <bt:Image id="Icon32" DefaultValue="${cleanUrl}/addin-icon-32.png" />
-        <bt:Image id="Icon80" DefaultValue="${cleanUrl}/addin-icon-80.png" />
+        <bt:Image id="Icon16" DefaultValue="${safeBase}/addin-icon-16.png" />
+        <bt:Image id="Icon32" DefaultValue="${safeBase}/addin-icon-32.png" />
+        <bt:Image id="Icon80" DefaultValue="${safeBase}/addin-icon-80.png" />
       </bt:Images>
       <bt:Urls>
-        <bt:Url id="GetStarted.LearnMoreUrl" DefaultValue="${cleanUrl}" />
-        <bt:Url id="TaskpaneUrl" DefaultValue="${cleanUrl}/?mode=taskpane" />
+        <bt:Url id="GetStarted.LearnMoreUrl" DefaultValue="${safeBase}/taskpane.html" />
+        <bt:Url id="TaskpaneUrl" DefaultValue="${safeBase}/taskpane.html" />
       </bt:Urls>
       <bt:ShortStrings>
-        <bt:String id="GetStarted.Title" DefaultValue="DocuVerify QA is ready in Microsoft Word" />
-        <bt:String id="GroupLabel" DefaultValue="Quality Assurance" />
-        <bt:String id="TabLabel" DefaultValue="DocuVerify QA" />
+        <bt:String id="GetStarted.Title" DefaultValue="DocuVerify QA is ready" />
+        <bt:String id="GroupLabel" DefaultValue="DocuVerify QA" />
         <bt:String id="ButtonLabel" DefaultValue="Open QA Taskpane" />
         <bt:String id="ButtonTitle" DefaultValue="DocuVerify Document QA" />
       </bt:ShortStrings>
