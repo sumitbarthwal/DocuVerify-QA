@@ -3,6 +3,7 @@ import { getLineNumber } from './grammarRules';
 import {
   scanContinuousIdentifiersWithCommas,
   scanCurrencyThousandsSeparators,
+  scanMixedNumberingFormats,
   formatNumberWithCommas,
 } from './numberIntelligence';
 import { maskNonProse } from './textSanitizer';
@@ -282,6 +283,9 @@ export function checkUniformityAndPlaceholders(
 
   const currIssues = scanCurrencyThousandsSeparators(rawText);
   issues.push(...currIssues);
+
+  const mixedGroupIssues = scanMixedNumberingFormats(rawText);
+  issues.push(...mixedGroupIssues);
 
   // 5. Bullet Point Terminal Punctuation Uniformity
   const lines = text.split('\n');

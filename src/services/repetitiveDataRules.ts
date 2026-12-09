@@ -4,15 +4,48 @@ import { maskNonProse, parseFlexibleNumber } from './textSanitizer';
 
 /**
  * Normalizes metric names for cross-document clustering
- * (e.g., "Total Gross Bookings" and "Gross bookings" -> "gross bookings")
+ * (e.g., "Our Reported Gross Bookings" and "Gross bookings" -> "gross bookings")
+ * Preserves time/period/scope/polarity qualifiers (Annual, Quarterly, Monthly, Gross, Net, Q1-Q4, FY2024)
+ * so distinct periods or gross vs net figures do not generate false-positive conflicts.
  */
-function normalizeMetricKey(name: string): string {
-  return name
+function normalizeMetricKey(name: string, surroundingLine?: string): string {
+  const baseKey = name
     .toLowerCase()
-    .replace(/\b(total|the|overall|annual|quarterly|monthly|our|company's|global)\b/g, '')
+    .replace(/\b(the|our|company's|reported|estimated|overall)\b/g, '')
     .replace(/[^a-z0-9]/g, ' ')
     .trim()
     .replace(/\s+/g, ' ');
+
+  if (!surroundingLine) return baseKey;
+
+  // If the label itself does not contain a period qualifier, check the immediate line for Q1-Q4 or FY20xx/20xx
+  const hasExplicitPeriod = /\b(?:q[1-4]|fy\s*20\d{2}|20\d{2}|h[12]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|annual|quarterly|monthly)\b/i.test(baseKey);
+  if (!hasExplicitPeriod) {
+    const linePeriodMatch = surroundingLine.match(/\b(q[1-4](?:\s*20\d{2})?|fy\s*20\d{2}|h[12]\s*20\d{2})\b/i);
+    if (linePeriodMatch) {
+      return `${baseKey} [${linePeriodMatch[1].toLowerCase().replace(/\s+/g, '')}]`;
+    }
+  }
+  return baseKey;
+}
+
+function getConflictDiagnosticNote(a: number | null, b: number | null): string {
+  if (a === null || b === null || a === 0 || b === 0 || a === b) return '';
+  const ratio = Math.abs(b / a);
+  if (Math.abs(ratio - 10) < 0.001 || Math.abs(ratio - 100) < 0.001 || Math.abs(ratio - 0.1) < 0.0001 || Math.abs(ratio - 0.01) < 0.0001) {
+    const factor = ratio >= 1 ? `${Math.round(ratio)}×` : `1/${Math.round(1 / ratio)}×`;
+    return ` Likely ${factor} decimal or zero-slippage error.`;
+  }
+  const digitsA = String(Math.round(Math.abs(a)));
+  const digitsB = String(Math.round(Math.abs(b)));
+  if (digitsA.length >= 3 && digitsA.length === digitsB.length && digitsA !== digitsB) {
+    const sortedA = digitsA.split('').sort().join('');
+    const sortedB = digitsB.split('').sort().join('');
+    if (sortedA === sortedB) {
+      return ` Suspected transposed-digit typo (${digitsA} vs ${digitsB}).`;
+    }
+  }
+  return '';
 }
 
 /**
@@ -86,7 +119,12 @@ export function checkRepetitiveAndUnchangedData(
     const numVal = parseNumericValue(rawValue);
     if (numVal === null) continue;
 
-    const normKey = normalizeMetricKey(rawLabel);
+    const lineStart = text.lastIndexOf('\n', matchIndex - 1) + 1;
+    let lineEnd = text.indexOf('\n', matchIndex);
+    if (lineEnd === -1) lineEnd = text.length;
+    const currentLine = text.slice(lineStart, lineEnd);
+
+    const normKey = normalizeMetricKey(rawLabel, currentLine);
     if (normKey.length < 3) continue;
 
     const occurrence: MetricOccurrence = {
@@ -123,7 +161,7 @@ export function checkRepetitiveAndUnchangedData(
     const numVal = parseNumericValue(rawValue);
     if (numVal === null) continue;
 
-    const normKey = normalizeMetricKey(rawLabel);
+    const normKey = normalizeMetricKey(rawLabel, match[0]);
     if (normKey.length < 3) continue;
 
     const occurrence: MetricOccurrence = {
@@ -194,12 +232,13 @@ export function checkRepetitiveAndUnchangedData(
 
         for (const laterOcc of laterOccs) {
           if (laterOcc.numericValue !== firstOcc.numericValue) {
+            const diagnosticNote = getConflictDiagnosticNote(firstOcc.numericValue, laterOcc.numericValue);
             issues.push({
               id: `rep-conflict-${idCounter++}`,
               category: 'data-continuity',
               severity: 'critical',
               title: `Conflicting Repeated Metric: "${data.displayName}"`,
-              description: `"${data.displayName}" was stated as "${firstOcc.value}" on line ${firstOcc.lineNumber}, but is reported here as "${laterOcc.value}" on line ${laterOcc.lineNumber}. One of these figures may be mistakenly entered or un-reconciled.`,
+              description: `"${data.displayName}" was stated as "${firstOcc.value}" on line ${firstOcc.lineNumber}, but is reported here as "${laterOcc.value}" on line ${laterOcc.lineNumber}.${diagnosticNote}`,
               originalText: laterOcc.rawSnippet,
               suggestedText: laterOcc.rawSnippet.replace(laterOcc.value, firstOcc.value),
               startOffset: laterOcc.startOffset,

@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { QAIssue } from '../types';
-import { renderDocxInContainer, syncParagraphEditsInDocx } from '../services/docxEngineService';
+import {
+  renderDocxInContainer,
+  syncParagraphEditsInDocx,
+  findDocxMediaByImageSrc,
+  replaceDocxMediaImage,
+} from '../services/docxEngineService';
+import { DocumentPhotoViewer, SavedPhotoPayload } from './DocumentPhotoViewer';
 import {
   FileText,
   Loader2,
@@ -17,6 +23,7 @@ import {
   AlignRight,
   List,
   ListOrdered,
+  Image as ImageIcon,
 } from 'lucide-react';
 
 export interface DocxInPlacePatchSignal {
@@ -55,6 +62,12 @@ interface WordDocumentViewerProps {
   isEditable?: boolean;
   strictFormatting?: boolean;
   onToggleStrictFormatting?: () => void;
+  onPhotoEdited?: (
+    oldSrc: string,
+    saved: SavedPhotoPayload,
+    updatedBuffer: ArrayBuffer,
+    imageIndex: number
+  ) => void;
 }
 
 /**
@@ -224,7 +237,9 @@ export function WordDocumentViewer({
   isEditable = true,
   strictFormatting = true,
   onToggleStrictFormatting,
+  onPhotoEdited,
 }: WordDocumentViewerProps) {
+  const rootWrapperRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollWrapperRef = useRef<HTMLDivElement>(null);
   const [isRendering, setIsRendering] = useState<boolean>(false);
@@ -233,6 +248,19 @@ export function WordDocumentViewer({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [naturalPageWidth, setNaturalPageWidth] = useState<number>(816);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [hoveredPhoto, setHoveredPhoto] = useState<{
+    imgEl: HTMLImageElement;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [activePhoto, setActivePhoto] = useState<{
+    imgEl: HTMLImageElement;
+    src: string;
+    alt: string;
+    imageIndex: number;
+    mediaPath?: string;
+    preferredMime: 'image/jpeg' | 'image/png';
+  } | null>(null);
 
   const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingCooldownRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -445,9 +473,86 @@ export function WordDocumentViewer({
     snapshotEditableBlocks(root);
   }, [isEditable, handleDocumentInput, onNaturalWidthDetected]);
 
+  const openPhotoEditorForImg = useCallback(async (imgEl: HTMLImageElement) => {
+    const root = containerRef.current;
+    if (!root) return;
+    const allImgs = Array.from<HTMLImageElement>(root.querySelectorAll<HTMLImageElement>('section.docx img'));
+    const imageIndex = Math.max(0, allImgs.indexOf(imgEl));
+    const currentSrc = imgEl.getAttribute('src') || imgEl.src;
+    const alt = imgEl.getAttribute('alt') || imgEl.getAttribute('title') || `Document Photo ${imageIndex + 1}`;
+
+    let mediaPath: string | undefined;
+    let preferredMime: 'image/jpeg' | 'image/png' = 'image/png';
+    if (latestBufferRef.current && currentSrc) {
+      const match = await findDocxMediaByImageSrc(latestBufferRef.current, currentSrc, imageIndex);
+      if (match) {
+        mediaPath = match.mediaPath;
+        preferredMime = match.mimeType;
+      }
+    }
+
+    setHoveredPhoto(null);
+    setActivePhoto({
+      imgEl,
+      src: currentSrc,
+      alt,
+      imageIndex,
+      mediaPath,
+      preferredMime,
+    });
+  }, []);
+
+  const handleSaveEditedPhoto = useCallback(
+    async (saved: SavedPhotoPayload) => {
+      if (!activePhoto) return;
+      const { imgEl, src: oldSrc, imageIndex, mediaPath } = activePhoto;
+
+      setSaveStatus('saving');
+
+      // Update live rendered DOM image immediately without losing scroll position
+      imgEl.src = saved.dataUrl;
+      imgEl.alt = saved.alt;
+      imgEl.style.height = 'auto';
+      imgEl.style.objectFit = 'contain';
+
+      let nextBuffer = latestBufferRef.current;
+      if (latestBufferRef.current) {
+        const replaced = await replaceDocxMediaImage(latestBufferRef.current, {
+          mediaPath,
+          imgSrc: oldSrc,
+          imageIndex,
+          newImageDataUrl: saved.dataUrl,
+          newWidthPx: saved.width,
+          newHeightPx: saved.height,
+          newAltText: saved.alt,
+        });
+        if (replaced.buffer !== latestBufferRef.current) {
+          skipRenderBuffersRef.current.add(replaced.buffer);
+          latestBufferRef.current = replaced.buffer;
+          nextBuffer = replaced.buffer;
+        }
+      }
+
+      if (nextBuffer) {
+        if (onPhotoEdited) {
+          onPhotoEdited(oldSrc, saved, nextBuffer, imageIndex);
+        } else if (onSnapshotUpdate && containerRef.current) {
+          const auditText = extractAuditTextFromRoot(containerRef.current);
+          onSnapshotUpdate(auditText, nextBuffer);
+        } else if (onDocxBufferChange) {
+          onDocxBufferChange(nextBuffer);
+        }
+      }
+
+      setSaveStatus('saved');
+      setTimeout(() => setSaveStatus('idle'), 2000);
+    },
+    [activePhoto, onPhotoEdited, onSnapshotUpdate, onDocxBufferChange]
+  );
+
   /**
-   * Delegated click handler inside rendered Word container: handles QA mark clicks
-   * and running header/footer modal triggers.
+   * Delegated click handler inside rendered Word container: handles QA mark clicks,
+   * embedded photograph editing, and running header/footer modal triggers.
    */
   const handleContainerClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -476,14 +581,42 @@ export function WordDocumentViewer({
         return;
       }
 
+      const imgEl = target.closest('section.docx img') as HTMLImageElement | null;
+      if (imgEl) {
+        e.stopPropagation();
+        e.preventDefault();
+        void openPhotoEditorForImg(imgEl);
+        return;
+      }
+
       const hfEl = target.closest('section.docx header, section.docx footer');
       if (hfEl && onOpenHeaderFooterModal) {
         e.stopPropagation();
         onOpenHeaderFooterModal();
       }
     },
-    [issues, onSelectIssue, onOpenHeaderFooterModal]
+    [issues, onSelectIssue, onOpenHeaderFooterModal, openPhotoEditorForImg]
   );
+
+  const handleContainerMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    const wrapper = rootWrapperRef.current;
+    if (!target || !wrapper) return;
+
+    const imgEl = target.closest('section.docx img') as HTMLImageElement | null;
+    if (!imgEl) {
+      if (hoveredPhoto) setHoveredPhoto(null);
+      return;
+    }
+
+    const imgRect = imgEl.getBoundingClientRect();
+    const wrapRect = wrapper.getBoundingClientRect();
+    const top = Math.max(44, imgRect.top - wrapRect.top + 8);
+    const left = Math.max(8, imgRect.right - wrapRect.left - 96);
+    if (!hoveredPhoto || hoveredPhoto.imgEl !== imgEl) {
+      setHoveredPhoto({ imgEl, top, left });
+    }
+  }, [hoveredPhoto]);
 
   /**
    * Applies QA issue highlights incrementally across pages using multi-node phrase wrapping
@@ -830,7 +963,11 @@ export function WordDocumentViewer({
   const scaledWidthPx = Math.round(naturalPageWidth * (zoomLevel / 100));
 
   return (
-    <div className="relative w-full h-full flex flex-col overflow-hidden bg-[#f3f2f1] select-text">
+    <div
+      ref={rootWrapperRef}
+      onMouseLeave={() => setHoveredPhoto(null)}
+      className="relative w-full h-full flex flex-col overflow-hidden bg-[#f3f2f1] select-text"
+    >
       {/* Compact Document Control Bar */}
       <div className="bg-white border-b border-[#d2d0ce] px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-slate-700 shrink-0 z-20">
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -1030,12 +1167,42 @@ export function WordDocumentViewer({
               <div
                 ref={containerRef}
                 onClick={handleContainerClick}
+                onMouseMove={handleContainerMouseMove}
                 className="word-docx-preview-root flex flex-col items-center"
               />
             </div>
           </div>
         </div>
       </div>
+
+      {/* Floating Edit Photo Button over hovered DOCX photograph */}
+      {hoveredPhoto && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void openPhotoEditorForImg(hoveredPhoto.imgEl);
+          }}
+          style={{ top: `${hoveredPhoto.top}px`, left: `${hoveredPhoto.left}px` }}
+          className="absolute z-30 px-2.5 py-1 bg-slate-900/90 hover:bg-blue-600 text-white text-[11px] font-medium rounded shadow-lg flex items-center gap-1.5 transition cursor-pointer"
+          title="Crop, rotate, adjust, redact, or replace this photograph"
+        >
+          <ImageIcon className="w-3 h-3" />
+          <span>Edit Photo</span>
+        </button>
+      )}
+
+      {/* Interactive Document Photo Editor Modal */}
+      {activePhoto && (
+        <DocumentPhotoViewer
+          isOpen={!!activePhoto}
+          src={activePhoto.src}
+          alt={activePhoto.alt}
+          preferredMime={activePhoto.preferredMime}
+          onSavePhoto={handleSaveEditedPhoto}
+          onClose={() => setActivePhoto(null)}
+        />
+      )}
 
       {/* Wrapper styling: strictly preserve docx-preview native fonts, spacing, borders, widths, and margins */}
       <style>{`
@@ -1057,6 +1224,15 @@ export function WordDocumentViewer({
 
         .word-docx-preview-root section.docx article[contenteditable="true"] {
           outline: none !important;
+        }
+
+        .word-docx-preview-root section.docx img {
+          cursor: pointer !important;
+          transition: outline 0.15s ease, filter 0.15s ease;
+        }
+        .word-docx-preview-root section.docx img:hover {
+          outline: 2px solid #2563eb !important;
+          outline-offset: 2px;
         }
 
         .word-docx-preview-root section.docx .word-interactive-hf {

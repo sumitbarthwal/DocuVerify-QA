@@ -23,14 +23,15 @@ import {
   Scissors,
   Columns2,
   AlertCircle,
+  ImagePlus,
 } from 'lucide-react';
 import { QAIssue, ReportStats } from '../types';
 import { autoFormatDocumentText } from '../services/uniformityRules';
-import { patchDocxArrayBuffer } from '../services/docxEngineService';
+import { patchDocxArrayBuffer, replaceDocxMediaImage, insertImageIntoDocx } from '../services/docxEngineService';
 import { DocumentPageView } from './DocumentPageView';
 import { WordDocumentViewer, DocxInPlacePatchSignal, TargetRectBox } from './WordDocumentViewer';
 import { FloatingFixBox } from './FloatingFixBox';
-import { DocumentPhotoViewer } from './DocumentPhotoViewer';
+import { DocumentPhotoViewer, SavedPhotoPayload } from './DocumentPhotoViewer';
 
 interface DocumentEditorProps {
   content: string;
@@ -150,12 +151,18 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   const [overlayActiveIssue, setOverlayActiveIssue] = useState<QAIssue | null>(null);
   const [overlayTargetRect, setOverlayTargetRect] = useState<TargetRectBox | null>(null);
 
-  // Photo viewer state
-  const [activePhoto, setActivePhoto] = useState<{ src: string; alt: string; caption?: string } | null>(null);
+  // Photo viewer / editor state
+  const [activePhoto, setActivePhoto] = useState<{
+    src: string;
+    alt: string;
+    caption?: string;
+    isNewInsert?: boolean;
+  } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
   const lineNumbersRef = useRef<HTMLDivElement>(null);
+  const insertPhotoInputRef = useRef<HTMLInputElement>(null);
   const patchTokenRef = useRef<number>(2000);
   const overlayClickRef = useRef<string | null>(null);
 
@@ -232,6 +239,89 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
       setMatchCount(0);
     }
   }, [findQuery, content]);
+
+  const handleInsertPhotoSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        const cleanName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ') || 'Inserted Photo';
+        setActivePhoto({
+          src: reader.result,
+          alt: cleanName,
+          caption: 'Adjust or crop before inserting into document',
+          isNewInsert: true,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleSaveEditorPhoto = async (saved: SavedPhotoPayload) => {
+    if (!activePhoto) return;
+    if (activePhoto.isNewInsert) {
+      const mdSnippet = `\n\n![${saved.alt}](${saved.dataUrl})\n\n`;
+      let updatedContent = content;
+      if (textareaRef.current && (viewMode === 'edit' || viewMode === 'split')) {
+        const pos = textareaRef.current.selectionStart ?? content.length;
+        updatedContent = content.slice(0, pos) + mdSnippet + content.slice(pos);
+      } else {
+        updatedContent = `${content.trimEnd()}${mdSnippet}`;
+      }
+      let nextBuffer = docxBuffer || null;
+      if (docxBuffer) {
+        nextBuffer = await insertImageIntoDocx(docxBuffer, {
+          imageDataUrl: saved.dataUrl,
+          altText: saved.alt,
+          widthPx: saved.width,
+          heightPx: saved.height,
+        });
+      }
+      if (onSnapshotUpdate) {
+        onSnapshotUpdate(updatedContent, nextBuffer);
+      } else {
+        if (nextBuffer && onDocxBufferChange) onDocxBufferChange(nextBuffer);
+        onChange(updatedContent);
+      }
+      setFormatNotice(`Inserted photo "${saved.alt}" into document`);
+      setTimeout(() => setFormatNotice(null), 2500);
+      return;
+    }
+
+    const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    let updatedContent = content.replace(
+      new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+      `![${saved.alt}](${saved.dataUrl})`
+    );
+    if (updatedContent === content && activePhoto.alt) {
+      const escapedAlt = activePhoto.alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      updatedContent = content.replace(
+        new RegExp(`!\\[${escapedAlt}\\]\\([^)]*\\)`),
+        `![${saved.alt}](${saved.dataUrl})`
+      );
+    }
+    let nextBuffer = docxBuffer || null;
+    if (docxBuffer) {
+      const res = await replaceDocxMediaImage(docxBuffer, {
+        imgSrc: activePhoto.src,
+        newImageDataUrl: saved.dataUrl,
+        newWidthPx: saved.width,
+        newHeightPx: saved.height,
+        newAltText: saved.alt,
+      });
+      nextBuffer = res.buffer;
+    }
+    if (onSnapshotUpdate) {
+      onSnapshotUpdate(updatedContent, nextBuffer);
+    } else {
+      if (nextBuffer && onDocxBufferChange) onDocxBufferChange(nextBuffer);
+      onChange(updatedContent);
+    }
+    setFormatNotice(`Saved edits to "${saved.alt}"`);
+    setTimeout(() => setFormatNotice(null), 2500);
+  };
 
   const handleReplaceAll = async () => {
     if (!findQuery) return;
@@ -421,6 +511,23 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
               <span className="hidden sm:inline">Format</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => insertPhotoInputRef.current?.click()}
+            className="px-2 py-1 text-slate-700 hover:bg-slate-100 border border-slate-200 rounded transition flex items-center gap-1 text-xs font-medium"
+            title="Insert and edit a new photograph in the document"
+          >
+            <ImagePlus className="w-3.5 h-3.5 text-slate-600" />
+            <span className="hidden sm:inline">Photo</span>
+          </button>
+          <input
+            ref={insertPhotoInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleInsertPhotoSelected}
+            className="hidden"
+          />
 
           <button
             type="button"
@@ -779,6 +886,18 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                 isEditable={false}
                 strictFormatting={strictFormatting}
                 onToggleStrictFormatting={onToggleStrictFormatting}
+                onPhotoEdited={(oldSrc, saved, nextBuffer) => {
+                  const escapedOld = oldSrc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  const updatedContent = oldSrc
+                    ? content.replace(new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'), `![${saved.alt}](${saved.dataUrl})`)
+                    : content;
+                  if (onSnapshotUpdate) {
+                    onSnapshotUpdate(updatedContent, nextBuffer);
+                  } else {
+                    onDocxBufferChange?.(nextBuffer);
+                    if (updatedContent !== content) onChange(updatedContent);
+                  }
+                }}
               />
             </div>
           ) : (
@@ -868,6 +987,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
           src={activePhoto.src}
           alt={activePhoto.alt}
           caption={activePhoto.caption}
+          onSavePhoto={handleSaveEditorPhoto}
           onClose={() => setActivePhoto(null)}
         />
       )}
@@ -925,12 +1045,17 @@ function RenderHighlightedText({
       renderedLines.push(
         <div
           key={`preview-img-${idx}`}
-          className="my-4 p-3 bg-slate-50 border border-slate-200 rounded-lg text-center cursor-pointer hover:border-blue-400 transition"
+          className="group relative my-4 p-3 bg-slate-50 border border-slate-200 rounded-lg text-center cursor-pointer hover:border-blue-400 transition"
           onClick={(e) => {
             e.stopPropagation();
             onPhotoClick({ src, alt });
           }}
+          title="Click to crop, rotate, adjust, redact, or replace photograph"
         >
+          <span className="opacity-0 group-hover:opacity-100 transition-opacity absolute top-4 right-4 px-2 py-1 bg-slate-900/90 text-white text-[11px] font-medium rounded shadow flex items-center gap-1">
+            <ImageIcon className="w-3 h-3" />
+            <span>Edit Photo</span>
+          </span>
           <img src={src} alt={alt} className="max-h-60 max-w-full rounded mx-auto" loading="lazy" />
           <div className="mt-2 text-xs text-slate-500 flex items-center justify-center gap-1.5">
             <ImageIcon className="w-3.5 h-3.5 text-blue-600" />

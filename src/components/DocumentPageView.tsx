@@ -20,9 +20,14 @@ import {
   Minus,
 } from 'lucide-react';
 import { FloatingFixBox } from './FloatingFixBox';
-import { DocumentPhotoViewer } from './DocumentPhotoViewer';
+import { DocumentPhotoViewer, SavedPhotoPayload } from './DocumentPhotoViewer';
 import { WordDocumentViewer, DocxInPlacePatchSignal, TargetRectBox } from './WordDocumentViewer';
-import { createStandardDocxPackage, downloadDocxFile, patchDocxArrayBuffer } from '../services/docxEngineService';
+import {
+  createStandardDocxPackage,
+  downloadDocxFile,
+  patchDocxArrayBuffer,
+  replaceDocxMediaImage,
+} from '../services/docxEngineService';
 
 export type WordViewMode = 'print-layout' | 'read-mode' | 'web-layout';
 
@@ -858,6 +863,18 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
             isEditable={true}
             strictFormatting={strictFormatting}
             onToggleStrictFormatting={onToggleStrictFormatting}
+            onPhotoEdited={(oldSrc, saved, nextBuffer) => {
+              const escapedOld = oldSrc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const updatedContent = oldSrc
+                ? content.replace(new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'), `![${saved.alt}](${saved.dataUrl})`)
+                : content;
+              if (onSnapshotUpdate) {
+                onSnapshotUpdate(updatedContent, nextBuffer);
+              } else {
+                onDocxBufferChange?.(nextBuffer);
+                if (updatedContent !== content) onChange(updatedContent);
+              }
+            }}
           />
         </div>
       ) : (
@@ -1125,6 +1142,37 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
           src={activePhoto.src}
           alt={activePhoto.alt}
           caption={activePhoto.caption}
+          onSavePhoto={async (saved: SavedPhotoPayload) => {
+            const escapedOld = activePhoto.src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            let updatedContent = content.replace(
+              new RegExp(`!\\[[^\\]]*\\]\\(${escapedOld}\\)`, 'g'),
+              `![${saved.alt}](${saved.dataUrl})`
+            );
+            if (updatedContent === content && activePhoto.alt) {
+              const escapedAlt = activePhoto.alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              updatedContent = content.replace(
+                new RegExp(`!\\[${escapedAlt}\\]\\([^)]*\\)`),
+                `![${saved.alt}](${saved.dataUrl})`
+              );
+            }
+            let nextBuffer = docxBuffer || null;
+            if (docxBuffer) {
+              const res = await replaceDocxMediaImage(docxBuffer, {
+                imgSrc: activePhoto.src,
+                newImageDataUrl: saved.dataUrl,
+                newWidthPx: saved.width,
+                newHeightPx: saved.height,
+                newAltText: saved.alt,
+              });
+              nextBuffer = res.buffer;
+            }
+            if (onSnapshotUpdate) {
+              onSnapshotUpdate(updatedContent, nextBuffer);
+            } else {
+              if (nextBuffer && onDocxBufferChange) onDocxBufferChange(nextBuffer);
+              onChange(updatedContent);
+            }
+          }}
           onClose={() => setActivePhoto(null)}
         />
       )}
@@ -1219,9 +1267,14 @@ function RenderDocumentPageStructure({
       elements.push(
         <div
           key={`img-plate-${i}`}
-          className="my-5 p-3 bg-slate-50 border border-slate-200 rounded text-center cursor-pointer hover:border-blue-400 transition"
+          className="group relative my-5 p-3 bg-slate-50 border border-slate-200 rounded text-center cursor-pointer hover:border-blue-400 transition"
           onClick={() => onPhotoClick({ src, alt })}
+          title="Click to crop, rotate, adjust, redact, or replace photograph"
         >
+          <span className="opacity-0 group-hover:opacity-100 transition-opacity absolute top-4 right-4 px-2 py-1 bg-slate-900/90 text-white text-[11px] font-medium rounded shadow flex items-center gap-1">
+            <ImageIcon className="w-3 h-3" />
+            <span>Edit Photo</span>
+          </span>
           <img src={src} alt={alt} className="max-h-[340px] max-w-full object-contain rounded mx-auto" loading="lazy" />
           <div className="mt-2 flex items-center justify-center gap-1.5 text-xs text-slate-600">
             <ImageIcon className="w-3.5 h-3.5 text-blue-600" />

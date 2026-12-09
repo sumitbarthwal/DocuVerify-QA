@@ -873,3 +873,400 @@ export function downloadDocxFile(buffer: ArrayBuffer, filename: string) {
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
+
+/**
+ * Decodes a data: URL or blob: URL into raw bytes and MIME type.
+ */
+async function imageSrcToBytes(src: string): Promise<{ bytes: Uint8Array; mime: string } | null> {
+  try {
+    if (src.startsWith('data:')) {
+      const commaIdx = src.indexOf(',');
+      if (commaIdx === -1) return null;
+      const meta = src.slice(5, commaIdx);
+      const mime = meta.split(';')[0] || 'image/png';
+      const b64 = src.slice(commaIdx + 1);
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return { bytes, mime };
+    }
+    const res = await fetch(src);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const buf = await blob.arrayBuffer();
+    return { bytes: new Uint8Array(buf), mime: blob.type || 'image/png' };
+  } catch {
+    return null;
+  }
+}
+
+function bytesEqualExact(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return true;
+  // Fast edge + stride check before full scan
+  const step = Math.max(1, Math.floor(a.length / 64));
+  for (let i = 0; i < a.length; i += step) {
+    if (a[i] !== b[i]) return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function getMimeFromMediaPath(mediaPath: string): 'image/jpeg' | 'image/png' {
+  const lower = mediaPath.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  return 'image/png';
+}
+
+/**
+ * Matches a rendered <img> src (blob: or data:) back to the exact `word/media/*` entry
+ * inside a DOCX ZIP archive.
+ */
+export async function findDocxMediaByImageSrc(
+  buffer: ArrayBuffer,
+  imgSrc: string,
+  fallbackIndex?: number
+): Promise<{ mediaPath: string; mimeType: 'image/jpeg' | 'image/png' } | null> {
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const mediaPaths = Object.keys(zip.files)
+      .filter((k) => /^word\/media\//i.test(k) && !zip.files[k].dir)
+      .sort();
+
+    if (mediaPaths.length === 0) return null;
+
+    const decoded = await imageSrcToBytes(imgSrc);
+    if (decoded) {
+      for (const mp of mediaPaths) {
+        const entryBytes = await zip.file(mp)!.async('uint8array');
+        if (bytesEqualExact(decoded.bytes, entryBytes)) {
+          return { mediaPath: mp, mimeType: getMimeFromMediaPath(mp) };
+        }
+      }
+    }
+
+    // Ordered relationship fallback via document.xml <a:blip r:embed="...">
+    if (fallbackIndex !== undefined && fallbackIndex >= 0) {
+      const docXmlFile = zip.file('word/document.xml');
+      const relsFile = zip.file('word/_rels/document.xml.rels');
+      if (docXmlFile && relsFile) {
+        const docXml = await docXmlFile.async('text');
+        const relsXml = await relsFile.async('text');
+        const relMap = new Map<string, string>();
+        const relRegex = /<Relationship\b[^>]*>/gi;
+        let rm: RegExpExecArray | null;
+        while ((rm = relRegex.exec(relsXml)) !== null) {
+          const tag = rm[0];
+          const idM = tag.match(/\bId="([^"]+)"/i);
+          const targetM = tag.match(/\bTarget="([^"]+)"/i);
+          if (idM && targetM) {
+            const normalizedTarget = targetM[1].startsWith('word/')
+              ? targetM[1]
+              : `word/${targetM[1].replace(/^\.?\//, '')}`;
+            relMap.set(idM[1], normalizedTarget);
+          }
+        }
+        const blipIds: string[] = [];
+        const blipRegex = /<a:blip\b[^>]*r:embed="([^"]+)"/gi;
+        let bm: RegExpExecArray | null;
+        while ((bm = blipRegex.exec(docXml)) !== null) {
+          blipIds.push(bm[1]);
+        }
+        if (fallbackIndex < blipIds.length) {
+          const targetPath = relMap.get(blipIds[fallbackIndex]);
+          if (targetPath && zip.file(targetPath)) {
+            return { mediaPath: targetPath, mimeType: getMimeFromMediaPath(targetPath) };
+          }
+        }
+      }
+
+      if (fallbackIndex < mediaPaths.length) {
+        const mp = mediaPaths[fallbackIndex];
+        return { mediaPath: mp, mimeType: getMimeFromMediaPath(mp) };
+      }
+    }
+
+    return null;
+  } catch (err) {
+    console.warn('Could not match DOCX media entry:', err);
+    return null;
+  }
+}
+
+/**
+ * Replaces an embedded photograph inside an existing DOCX package in-place while preserving
+ * 100% of document formatting, styles, tables, margins, headers, and footers.
+ * Automatically updates <wp:extent> / <a:ext> aspect ratio when the photo is cropped or rotated.
+ */
+export async function replaceDocxMediaImage(
+  buffer: ArrayBuffer,
+  options: {
+    mediaPath?: string;
+    imgSrc?: string;
+    imageIndex?: number;
+    newImageDataUrl: string;
+    newWidthPx?: number;
+    newHeightPx?: number;
+    newAltText?: string;
+  }
+): Promise<{ buffer: ArrayBuffer; mediaPath: string | null }> {
+  try {
+    let mediaPath = options.mediaPath || null;
+    if (!mediaPath && options.imgSrc) {
+      const found = await findDocxMediaByImageSrc(buffer, options.imgSrc, options.imageIndex);
+      mediaPath = found?.mediaPath || null;
+    }
+
+    if (!mediaPath) {
+      return { buffer, mediaPath: null };
+    }
+
+    const encoded = await imageSrcToBytes(options.newImageDataUrl);
+    if (!encoded) {
+      return { buffer, mediaPath: null };
+    }
+
+    const zip = await JSZip.loadAsync(buffer);
+    if (!zip.file(mediaPath)) {
+      return { buffer, mediaPath: null };
+    }
+
+    // Write new binary data directly to the existing word/media/* slot
+    zip.file(mediaPath, encoded.bytes);
+
+    // Ensure [Content_Types].xml includes matching image MIME extension
+    const ext = mediaPath.split('.').pop()?.toLowerCase() || 'png';
+    const contentTypesFile = zip.file('[Content_Types].xml');
+    if (contentTypesFile) {
+      let ctXml = await contentTypesFile.async('text');
+      if (!new RegExp(`Extension="${ext}"`, 'i').test(ctXml)) {
+        const ctMime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'image/png';
+        ctXml = ctXml.replace(
+          '</Types>',
+          `  <Default Extension="${ext}" ContentType="${ctMime}"/>\n</Types>`
+        );
+        zip.file('[Content_Types].xml', ctXml);
+      }
+    }
+
+    // Update <wp:extent>, <a:ext>, and <wp:docPr descr="..."> if aspect ratio or alt text changed
+    const relTargetShort = mediaPath.replace(/^word\//i, '');
+    const relFiles = Object.keys(zip.files).filter((k) =>
+      /^word\/_rels\/(document|header\d*|footer\d*)\.xml\.rels$/i.test(k)
+    );
+
+    const hasValidDims =
+      options.newWidthPx &&
+      options.newHeightPx &&
+      options.newWidthPx > 0 &&
+      options.newHeightPx > 0;
+
+    for (const rf of relFiles) {
+      const relsXml = await zip.file(rf)!.async('text');
+      const matchedRids: string[] = [];
+      const relRegex = /<Relationship\b[^>]*>/gi;
+      let rm: RegExpExecArray | null;
+      while ((rm = relRegex.exec(relsXml)) !== null) {
+        const tag = rm[0];
+        const idM = tag.match(/\bId="([^"]+)"/i);
+        const targetM = tag.match(/\bTarget="([^"]+)"/i);
+        if (idM && targetM) {
+          const cleanTarget = targetM[1].replace(/^\.?\//, '').replace(/^word\//i, '');
+          if (cleanTarget.toLowerCase() === relTargetShort.toLowerCase()) {
+            matchedRids.push(idM[1]);
+          }
+        }
+      }
+
+      if (matchedRids.length === 0) continue;
+
+      const xmlPath = rf.replace('word/_rels/', 'word/').replace(/\.rels$/i, '');
+      const xmlFile = zip.file(xmlPath);
+      if (!xmlFile) continue;
+
+      let xmlContent = await xmlFile.async('text');
+      let xmlChanged = false;
+
+      // Update each <w:drawing>...</w:drawing> containing a matched r:embed
+      xmlContent = xmlContent.replace(/<w:drawing>[\s\S]*?<\/w:drawing>/gi, (drawingXml) => {
+        const referencesImage = matchedRids.some((rid) =>
+          new RegExp(`r:embed="${rid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`, 'i').test(drawingXml)
+        );
+        if (!referencesImage) return drawingXml;
+
+        let updatedDrawing = drawingXml;
+
+        if (hasValidDims) {
+          const ratio = options.newHeightPx! / options.newWidthPx!;
+          const extMatch = updatedDrawing.match(/<wp:extent\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"[^>]*\/?>/i);
+          if (extMatch) {
+            const origCx = parseInt(extMatch[1], 10);
+            if (origCx > 0) {
+              const nextCy = Math.max(9525, Math.round(origCx * ratio));
+              updatedDrawing = updatedDrawing.replace(
+                /(<wp:extent\b[^>]*cy=")(\d+)("[^>]*\/?>)/i,
+                `$1${nextCy}$3`
+              );
+              updatedDrawing = updatedDrawing.replace(
+                /(<a:ext\b[^>]*cx=")(\d+)("\s+cy=")(\d+)("[^>]*\/?>)/i,
+                `$1${origCx}$3${nextCy}$5`
+              );
+              xmlChanged = true;
+            }
+          }
+        }
+
+        if (options.newAltText !== undefined) {
+          const safeAlt = escapeXml(options.newAltText);
+          if (/\bdescr="[^"]*"/i.test(updatedDrawing)) {
+            updatedDrawing = updatedDrawing.replace(
+              /(<wp:docPr\b[^>]*\bdescr=")[^"]*(")/i,
+              `$1${safeAlt}$2`
+            );
+          } else {
+            updatedDrawing = updatedDrawing.replace(
+              /(<wp:docPr\b[^>]*?)(\/?>)/i,
+              `$1 descr="${safeAlt}"$2`
+            );
+          }
+          xmlChanged = true;
+        }
+
+        return updatedDrawing;
+      });
+
+      if (xmlChanged) {
+        zip.file(xmlPath, xmlContent);
+      }
+    }
+
+    const outBuffer = await zip.generateAsync({
+      type: 'arraybuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 5 },
+    });
+
+    return { buffer: outBuffer, mediaPath };
+  } catch (err) {
+    console.warn('Error replacing DOCX media image:', err);
+    return { buffer, mediaPath: null };
+  }
+}
+
+/**
+ * Inserts a new photograph into an existing DOCX package right before the document end section
+ * while preserving all existing formatting, styles, tables, and margins.
+ */
+export async function insertImageIntoDocx(
+  buffer: ArrayBuffer,
+  options: {
+    imageDataUrl: string;
+    altText?: string;
+    widthPx: number;
+    heightPx: number;
+  }
+): Promise<ArrayBuffer> {
+  try {
+    const encoded = await imageSrcToBytes(options.imageDataUrl);
+    if (!encoded) return buffer;
+
+    const zip = await JSZip.loadAsync(buffer);
+    const docXmlFile = zip.file('word/document.xml');
+    if (!docXmlFile) return buffer;
+
+    const isJpeg = encoded.mime.includes('jpeg') || encoded.mime.includes('jpg');
+    const ext = isJpeg ? 'jpeg' : 'png';
+    const mediaFilename = `image_inserted_${Date.now()}.${ext}`;
+    const mediaFullPath = `word/media/${mediaFilename}`;
+
+    zip.file(mediaFullPath, encoded.bytes);
+
+    // Ensure [Content_Types].xml knows about png/jpeg
+    const ctFile = zip.file('[Content_Types].xml');
+    if (ctFile) {
+      let ctXml = await ctFile.async('text');
+      if (!new RegExp(`Extension="${ext}"`, 'i').test(ctXml)) {
+        ctXml = ctXml.replace(
+          '</Types>',
+          `  <Default Extension="${ext}" ContentType="${isJpeg ? 'image/jpeg' : 'image/png'}"/>\n</Types>`
+        );
+        zip.file('[Content_Types].xml', ctXml);
+      }
+    }
+
+    // Add relationship in word/_rels/document.xml.rels
+    const relsPath = 'word/_rels/document.xml.rels';
+    let relsXml =
+      (await zip.file(relsPath)?.async('text')) ||
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n</Relationships>`;
+
+    const newRid = `rIdImg${Date.now()}`;
+    relsXml = relsXml.replace(
+      '</Relationships>',
+      `  <Relationship Id="${newRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${mediaFilename}"/>\n</Relationships>`
+    );
+    zip.file(relsPath, relsXml);
+
+    // Compute clean EMUs (max ~5.5 inches wide)
+    const maxCx = 5029200; // ~5.5in
+    const rawCx = Math.max(100, options.widthPx) * 9525;
+    const cx = Math.min(maxCx, rawCx);
+    const cy = Math.max(9525, Math.round(cx * (Math.max(1, options.heightPx) / Math.max(1, options.widthPx))));
+    const docPrId = Math.floor(Math.random() * 90000) + 10000;
+    const alt = escapeXml(options.altText || 'Inserted Photo');
+
+    const imgParagraph = `
+    <w:p>
+      <w:pPr><w:jc w:val="center"/><w:spacing w:before="160" w:after="160"/></w:pPr>
+      <w:r>
+        <w:drawing>
+          <wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0">
+            <wp:extent cx="${cx}" cy="${cy}"/>
+            <wp:docPr id="${docPrId}" name="${alt}" descr="${alt}"/>
+            <a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                <pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                  <pic:nvPicPr>
+                    <pic:cNvPr id="${docPrId}" name="${alt}"/>
+                    <pic:cNvPicPr/>
+                  </pic:nvPicPr>
+                  <pic:blipFill>
+                    <a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="${newRid}"/>
+                    <a:stretch><a:fillRect/></a:stretch>
+                  </pic:blipFill>
+                  <pic:spPr>
+                    <a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>
+                    <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                  </pic:spPr>
+                </pic:pic>
+              </a:graphicData>
+            </a:graphic>
+          </wp:inline>
+        </w:drawing>
+      </w:r>
+    </w:p>`;
+
+    let docXml = await docXmlFile.async('text');
+    if (/<w:sectPr\b/i.test(docXml)) {
+      const lastSectIdx = docXml.lastIndexOf('<w:sectPr');
+      docXml = docXml.slice(0, lastSectIdx) + imgParagraph + docXml.slice(lastSectIdx);
+    } else {
+      docXml = docXml.replace('</w:body>', `${imgParagraph}</w:body>`);
+    }
+    zip.file('word/document.xml', docXml);
+
+    return await zip.generateAsync({
+      type: 'arraybuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 5 },
+    });
+  } catch (err) {
+    console.warn('Error inserting image into DOCX:', err);
+    return buffer;
+  }
+}
+

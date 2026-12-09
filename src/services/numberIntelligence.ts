@@ -504,3 +504,185 @@ export function scanCurrencyThousandsSeparators(rawText: string): QAIssue[] {
 
   return issues;
 }
+
+/**
+ * Detects mixing Indian (1,50,000) and International (150,000) comma grouping within the same currency context
+ * inside the same document (only numbers >= 6 digits differ between both systems).
+ */
+export function scanMixedNumberingFormats(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
+  const issues: QAIssue[] = [];
+  let idCounter = 1;
+
+  // Match 6+ digit grouped numbers so both 250,000 (international) and 1,50,000 (Indian) are captured while 12,000 (identical in both) is skipped
+  const groupedNumRegex = /(?:([$€£¥₹]|Rs\.?|INR|USD|EUR|GBP)\s*)?\b(\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?|\d{3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:,\d{3}){2,}(?:\.\d+)?)\b(?:\s*(USD|EUR|GBP|INR|dollars|euros|pounds|rupees))?/gi;
+
+  interface GroupedNumMatch {
+    rawFull: string;
+    rawNum: string;
+    prefix?: string;
+    suffix?: string;
+    style: 'indian' | 'international';
+    family: 'inr' | 'western' | 'unlabeled';
+    offset: number;
+    numOffset: number;
+  }
+
+  const matches: GroupedNumMatch[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = groupedNumRegex.exec(text)) !== null) {
+    const prefix = m[1];
+    const rawNum = m[2];
+    const suffix = m[3];
+    const intPart = rawNum.split('.')[0];
+
+    const isIndianGrouped = /^\d{1,2}(?:,\d{2})+,\d{3}$/.test(intPart);
+    const isIntlGrouped = /^\d{3}(?:,\d{3})+$/.test(intPart) || /^\d{1,3}(?:,\d{3}){2,}$/.test(intPart);
+    if (!isIndianGrouped && !isIntlGrouped) continue;
+
+    const evalCtx = evaluateNumberContext(text, m.index, m.index + m[0].length, rawNum);
+    if (evalCtx.isIdentifier || evalCtx.isDateOrYear || evalCtx.isMeasurementOrCode) continue;
+
+    let family: 'inr' | 'western' | 'unlabeled' = 'unlabeled';
+    if (prefix === '₹' || /^(?:INR|Rs\.?)$/i.test(prefix || '') || /^(?:INR|rupees)$/i.test(suffix || '')) {
+      family = 'inr';
+    } else if (prefix || suffix) {
+      family = 'western';
+    }
+
+    matches.push({
+      rawFull: m[0],
+      rawNum,
+      prefix,
+      suffix,
+      style: isIndianGrouped ? 'indian' : 'international',
+      family,
+      offset: m.index,
+      numOffset: m.index + m[0].indexOf(rawNum),
+    });
+  }
+
+  // Group by currency family (and keep unlabeled with dominant document family if only 1 family present)
+  const families: Array<'inr' | 'western' | 'unlabeled'> = ['inr', 'western', 'unlabeled'];
+  for (const fam of families) {
+    const group = matches.filter((x) => x.family === fam);
+    if (group.length < 2) continue;
+    const indianItems = group.filter((x) => x.style === 'indian');
+    const intlItems = group.filter((x) => x.style === 'international');
+    if (indianItems.length === 0 || intlItems.length === 0) continue;
+
+    // For explicit INR, canonical is Indian; for explicit Western currency, canonical is International; otherwise majority
+    const targetStyle: 'indian' | 'international' =
+      fam === 'inr'
+        ? 'indian'
+        : fam === 'western'
+        ? 'international'
+        : indianItems.length >= intlItems.length
+        ? 'indian'
+        : 'international';
+
+    const minority = targetStyle === 'indian' ? intlItems : indianItems;
+    for (const item of minority) {
+      const fixed = formatNumberWithCommas(item.rawNum, targetStyle === 'indian');
+      if (fixed === item.rawNum) continue;
+      issues.push({
+        id: `num-mix-grp-${idCounter++}`,
+        category: 'uniformity',
+        severity: 'warning',
+        title: 'Mixed Number Grouping System (Indian vs International)',
+        description: `Number "${item.rawNum}" uses ${item.style === 'indian' ? 'Indian (lakhs/crores)' : 'International (3-digit)'} comma grouping, conflicting with ${targetStyle === 'indian' ? 'Indian (e.g., 1,50,000)' : 'International (e.g., 150,000)'} formatting elsewhere in this currency context.`,
+        originalText: item.rawNum,
+        suggestedText: fixed,
+        startOffset: item.numOffset,
+        endOffset: item.numOffset + item.rawNum.length,
+        lineNumber: getLineNumber(text, item.numOffset),
+        ruleId: 'mixed-numbering-format',
+        autoApplicable: true,
+        explanation: `Maintain a single comma-grouping convention per currency (${targetStyle === 'indian' ? 'Indian 2,2,3 grouping' : 'International 3-digit grouping'}) to prevent misreading hundreds of thousands vs lakhs.`,
+      });
+    }
+  }
+
+  return issues;
+}
+
+/**
+ * Flags mathematically impossible or out-of-bounds domain numbers:
+ * 1) Bounded percentages > 100% (depreciation, discount, salvage, ownership, equity/market share, occupancy, completion, tax/GST/VAT)
+ * 2) Negative quantities on strictly non-negative counts/fields (Quantity, Headcount, Sum Insured, Salvage Value, Units Sold)
+ */
+export function scanImpossibleNumericValues(rawText: string): QAIssue[] {
+  const text = maskNonProse(rawText);
+  const issues: QAIssue[] = [];
+  let idCounter = 1;
+
+  // Bounded percentage > 100%
+  const boundedPctAfterRegex = /\b(depreciation|discount|salvage|occupancy|completion|ownership|equity\s+share|market\s+share|retention|tax\s+rate|gst|vat|commission)\b\s*(?:of|at|rate|:|=|-)?\s*(\d+(?:\.\d+)?)\s*%/gi;
+  let m: RegExpExecArray | null;
+  while ((m = boundedPctAfterRegex.exec(text)) !== null) {
+    const label = m[1];
+    const pctVal = parseFloat(m[2]);
+    if (!isNaN(pctVal) && pctVal > 100) {
+      issues.push({
+        id: `num-impos-pct1-${idCounter++}`,
+        category: 'data-continuity',
+        severity: 'critical',
+        title: `Out-of-Bounds Percentage (> 100%): ${label}`,
+        description: `"${label}" is listed as ${m[2]}%, which exceeds the maximum valid 100% bound.`,
+        originalText: m[0],
+        suggestedText: m[0],
+        startOffset: m.index,
+        endOffset: m.index + m[0].length,
+        lineNumber: getLineNumber(text, m.index),
+        ruleId: 'impossible-numeric-bound',
+        autoApplicable: false,
+        explanation: `Rates and shares such as ${label} cannot logically exceed 100%. Verify whether a decimal point was omitted (e.g. 15.0% vs 150%).`,
+      });
+    }
+  }
+
+  const boundedPctBeforeRegex = /\b(\d+(?:\.\d+)?)\s*%\s+(depreciation|discount|salvage|ownership|occupancy|completion|commission|gst|vat)\b/gi;
+  while ((m = boundedPctBeforeRegex.exec(text)) !== null) {
+    const pctVal = parseFloat(m[1]);
+    const label = m[2];
+    if (!isNaN(pctVal) && pctVal > 100) {
+      issues.push({
+        id: `num-impos-pct2-${idCounter++}`,
+        category: 'data-continuity',
+        severity: 'critical',
+        title: `Out-of-Bounds Percentage (> 100%): ${label}`,
+        description: `Stated "${m[0]}" exceeds 100% for ${label}.`,
+        originalText: m[0],
+        suggestedText: m[0],
+        startOffset: m.index,
+        endOffset: m.index + m[0].length,
+        lineNumber: getLineNumber(text, m.index),
+        ruleId: 'impossible-numeric-bound',
+        autoApplicable: false,
+        explanation: `${label} percentages are strictly bounded between 0% and 100%. Check for a missing decimal point.`,
+      });
+    }
+  }
+
+  // Strictly non-negative physical/policy fields
+  const nonNegFieldRegex = /\b(quantity|qty|headcount|employees|population|sum\s+insured|salvage\s+value|units\s+sold|claim\s+count)\b\s*(?::|=)\s*(-\s*(?:[$€£¥₹]|Rs\.?)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?|\(\s*(?:[$€£¥₹]|Rs\.?)?\s*\d+(?:,\d{2,3})*(?:\.\d+)?\s*\))/gi;
+  while ((m = nonNegFieldRegex.exec(text)) !== null) {
+    issues.push({
+      id: `num-impos-neg-${idCounter++}`,
+      category: 'data-continuity',
+      severity: 'critical',
+      title: `Invalid Negative Value for "${m[1]}"`,
+      description: `"${m[1]}" is reported as negative ("${m[2].trim()}"), which is invalid for a non-negative metric.`,
+      originalText: m[0],
+      suggestedText: m[0].replace(m[2], m[2].replace(/[-()\s]/g, '')),
+      startOffset: m.index,
+      endOffset: m.index + m[0].length,
+      lineNumber: getLineNumber(text, m.index),
+      ruleId: 'impossible-numeric-bound',
+      autoApplicable: false,
+      explanation: `Metrics such as ${m[1]} cannot have negative quantities unless representing a reversal entry.`,
+    });
+  }
+
+  return issues;
+}

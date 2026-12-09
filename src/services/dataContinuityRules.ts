@@ -112,6 +112,40 @@ export function checkDataContinuity(rawText: string): { issues: QAIssue[]; stats
         autoApplicable: true,
         explanation: `A metric moving from ${rawStart.trim()} up to ${rawEnd.trim()} represents an increase, not a decrease.`,
       });
+    } else if (startVal !== 0) {
+      // Check stated percentage change inside the surrounding clause/sentence
+      const clauseTail = text.slice(dirMatch.index, Math.min(text.length, dirMatch.index + fullMatch.length + 75)).split(/[.!?\n\r]/)[0];
+      // Skip "percentage points" or "bps" so basis-point commentary doesn't falsely trigger
+      if (!/\b(?:percentage\s+points?|pts|bps|basis\s+points?)\b/i.test(clauseTail)) {
+        const pctMentionMatch = clauseTail.match(/\b(\d+(?:\.\d+)?)%\s*(?:increase|decrease|growth|drop|decline|rise|reduction|gain|loss|jump|fall|higher|lower)?/i);
+        if (pctMentionMatch && pctMentionMatch.index !== undefined) {
+          const statedPct = parseFloat(pctMentionMatch[1]);
+          const actualPct = Math.abs((endVal - startVal) / startVal) * 100;
+          const absDiff = Math.abs(actualPct - statedPct);
+          if (absDiff > 0.6 && absDiff / (actualPct || 1) > 0.02) {
+            stats.inconsistenciesDetected++;
+            const roundedActual = Number.isInteger(actualPct) ? String(actualPct) : actualPct.toFixed(1).replace(/\.0$/, '');
+            const snippetStart = dirMatch.index;
+            const snippetEnd = dirMatch.index + Math.max(fullMatch.length, (pctMentionMatch.index ?? 0) + pctMentionMatch[0].length);
+            const snippet = text.slice(snippetStart, snippetEnd);
+            issues.push({
+              id: `dc-pct-chg-${idCounter++}`,
+              category: 'data-continuity',
+              severity: 'critical',
+              title: 'Stated Percentage Change Mismatch',
+              description: `Moving from ${rawStart.trim()} to ${rawEnd.trim()} is a ${roundedActual}% change, not ${pctMentionMatch[1]}%.`,
+              originalText: snippet,
+              suggestedText: snippet.replace(`${pctMentionMatch[1]}%`, `${roundedActual}%`),
+              startOffset: snippetStart,
+              endOffset: snippetEnd,
+              lineNumber: getLineNumber(text, snippetStart),
+              ruleId: 'percentage-change-mismatch',
+              autoApplicable: true,
+              explanation: `Calculated rate of change |(${endVal} - ${startVal}) / ${startVal}| × 100 = ${actualPct.toFixed(2)}%, which conflicts with the stated ${statedPct}%.`,
+            });
+          }
+        }
+      }
     }
   }
 

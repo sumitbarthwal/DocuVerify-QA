@@ -11,7 +11,8 @@ import {
   checkPhotoPlateAndExhibitCorrelation
 } from './surveyingRules';
 import { performDeepTableTextCrossScan } from './deepScanService';
-import { verifyTableCalculations, verifyDualNumberAndWordExpressions } from './advancedMathEngine';
+import { verifyTableCalculations, verifyDualNumberAndWordExpressions, verifyInlineEquations } from './advancedMathEngine';
+import { scanImpossibleNumericValues } from './numberIntelligence';
 import { analyzeDocumentTimeline } from './timelineIntelligence';
 import { auditDocumentCitations } from './citationIntelligence';
 import { checkProfessionalRegister } from './professionalRegister';
@@ -157,6 +158,8 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
 
   const mathTableResult = runTableMath ? verifyTableCalculations(text) : { issues: [], tableAudits: [] };
   const dualExprResult = runTableMath ? verifyDualNumberAndWordExpressions(text) : { issues: [], dualPairs: [] };
+  const inlineMathIssues = runTableMath ? verifyInlineEquations(text) : [];
+  const impossibleNumIssues = (config.checkDataContinuity && config.strictNumberValidation) ? scanImpossibleNumericValues(text) : [];
   const timelineResult = runTimeline ? analyzeDocumentTimeline(text) : { issues: [], events: [] };
   const citationResult = runCitations ? auditDocumentCitations(text) : { issues: [], citationItems: [] };
   const profRegisterIssues = config.checkGrammar ? checkProfessionalRegister(text) : [];
@@ -164,6 +167,8 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
   allIssues.push(
     ...mathTableResult.issues,
     ...dualExprResult.issues,
+    ...inlineMathIssues,
+    ...impossibleNumIssues,
     ...timelineResult.issues,
     ...citationResult.issues,
     ...profRegisterIssues
@@ -172,6 +177,8 @@ export function runFullDocumentQA(text: string, config: RuleConfig = DEFAULT_RUL
   continuityStats.inconsistenciesDetected += (
     mathTableResult.issues.length +
     dualExprResult.issues.length +
+    inlineMathIssues.length +
+    impossibleNumIssues.length +
     timelineResult.issues.length +
     citationResult.issues.length +
     profRegisterIssues.length
