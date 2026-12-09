@@ -1,17 +1,20 @@
 import mammoth from 'mammoth';
 import JSZip from 'jszip';
 import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { ReportStats, QAIssue } from '../types';
 import { createStandardDocxPackage, downloadDocxFile } from './docxEngineService';
 
-// Configure PDF.js worker if running in browser
-if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+// Configure local bundled PDF.js worker so PDF decoding always runs off the main thread
+if (typeof window !== 'undefined') {
   try {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version || '4.10.38'}/pdf.worker.min.mjs`;
+    pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
   } catch {
     // Graceful fallback
   }
 }
+
+const yieldToMain = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 export interface ImportResult {
   content: string;
@@ -104,8 +107,9 @@ export async function extractDocxMetadata(arrayBuffer: ArrayBuffer): Promise<{
     }
 
     // Extract embedded media images (word/media/*) using lightweight Blob URLs
-    // This avoids gigantic multi-megabyte base64 strings that freeze regex parsing and text rendering
+    // Yield cooperatively between media entries to avoid UI frame drops on image-heavy reports
     const mediaFiles = Object.keys(zip.files).filter(k => /^word\/media\//i.test(k));
+    let sliceStart = typeof performance !== 'undefined' ? performance.now() : 0;
     for (const mf of mediaFiles) {
       const uint8 = await zip.files[mf].async('uint8array');
       const ext = mf.split('.').pop()?.toLowerCase() || 'png';
@@ -117,6 +121,10 @@ export async function extractDocxMetadata(arrayBuffer: ArrayBuffer): Promise<{
         name: filename,
         dataUrl: blobUrl
       });
+      if (typeof performance !== 'undefined' && performance.now() - sliceStart > 12) {
+        await yieldToMain();
+        sliceStart = performance.now();
+      }
     }
   } catch (err) {
     console.warn('Docx metadata extraction notice:', err);
@@ -276,6 +284,165 @@ export function htmlToMarkdown(html: string): string {
     .trim();
 }
 
+// Cooperative async version of htmlToMarkdown for large Word HTML payloads
+export async function htmlToMarkdownAsync(html: string): Promise<string> {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, 'text/html');
+
+  function processNode(node: Node): string {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.textContent || '';
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
+    const el = node as HTMLElement;
+    const tag = el.tagName.toLowerCase();
+
+    switch (tag) {
+      case 'h1':
+        return `\n\n# ${Array.from(el.childNodes).map(processNode).join('').trim()}\n\n`;
+      case 'h2':
+        return `\n\n## ${Array.from(el.childNodes).map(processNode).join('').trim()}\n\n`;
+      case 'h3':
+        return `\n\n### ${Array.from(el.childNodes).map(processNode).join('').trim()}\n\n`;
+      case 'h4':
+      case 'h5':
+      case 'h6':
+        return `\n\n#### ${Array.from(el.childNodes).map(processNode).join('').trim()}\n\n`;
+      case 'img': {
+        const src = el.getAttribute('src') || '';
+        const alt = el.getAttribute('alt') || el.getAttribute('title') || 'Document Photo Plate';
+        if (!src) return '';
+        return `\n\n![${alt.replace(/[\[\]]/g, '')}](${src})\n\n`;
+      }
+      case 'figure': {
+        const img = el.querySelector('img');
+        const caption = el.querySelector('figcaption')?.textContent?.trim() || '';
+        if (img) {
+          const src = img.getAttribute('src') || '';
+          const alt = caption || img.getAttribute('alt') || 'Document Photo Plate';
+          return `\n\n![${alt.replace(/[\[\]]/g, '')}](${src})\n\n`;
+        }
+        return Array.from(el.childNodes).map(processNode).join('');
+      }
+      case 'p': {
+        const text = Array.from(el.childNodes).map(processNode).join('').trim();
+        return text ? `\n\n${text}\n\n` : '\n';
+      }
+      case 'blockquote': {
+        const text = Array.from(el.childNodes).map(processNode).join('').trim();
+        const bqLines = text.split('\n');
+        return '\n\n' + bqLines.map(l => `> ${l}`).join('\n') + '\n\n';
+      }
+      case 'ul': {
+        const items = Array.from(el.querySelectorAll(':scope > li'))
+          .map(li => `- ${Array.from(li.childNodes).map(processNode).join('').trim()}`)
+          .join('\n');
+        return `\n\n${items}\n\n`;
+      }
+      case 'ol': {
+        const items = Array.from(el.querySelectorAll(':scope > li'))
+          .map((li, idx) => `${idx + 1}. ${Array.from(li.childNodes).map(processNode).join('').trim()}`)
+          .join('\n');
+        return `\n\n${items}\n\n`;
+      }
+      case 'table': {
+        const rows = Array.from(el.querySelectorAll('tr'));
+        if (rows.length === 0) return '';
+        const tableLines: string[] = [];
+        let headerColsCount = 0;
+        rows.forEach((tr, rIdx) => {
+          const cells = Array.from(tr.querySelectorAll('th, td')).map(cell =>
+            Array.from(cell.childNodes).map(processNode).join('').trim().replace(/\r?\n+/g, ' <br /> ').replace(/\|/g, '\\|')
+          );
+          if (rIdx === 0) {
+            headerColsCount = Math.max(cells.length, 1);
+            tableLines.push(`| ${cells.join(' | ')} |`);
+            tableLines.push(`| ${cells.map(() => '---').join(' | ')} |`);
+          } else {
+            while (cells.length < headerColsCount) cells.push('');
+            tableLines.push(`| ${cells.join(' | ')} |`);
+          }
+        });
+        return `\n\n${tableLines.join('\n')}\n\n`;
+      }
+      case 'hr':
+        return '\n\n---\n\n';
+      case 'strong':
+      case 'b': {
+        const inner = Array.from(el.childNodes).map(processNode).join('');
+        if (!inner) return '';
+        const leading = inner.match(/^\s*/)?.[0] || '';
+        const trailing = inner.match(/\s*$/)?.[0] || '';
+        const trimmed = inner.trim();
+        return trimmed ? `${leading}**${trimmed}**${trailing}` : inner;
+      }
+      case 'em':
+      case 'i': {
+        const inner = Array.from(el.childNodes).map(processNode).join('');
+        if (!inner) return '';
+        const leading = inner.match(/^\s*/)?.[0] || '';
+        const trailing = inner.match(/\s*$/)?.[0] || '';
+        const trimmed = inner.trim();
+        return trimmed ? `${leading}*${trimmed}*${trailing}` : inner;
+      }
+      case 'u':
+      case 'ins': {
+        const inner = Array.from(el.childNodes).map(processNode).join('');
+        if (!inner) return '';
+        const leading = inner.match(/^\s*/)?.[0] || '';
+        const trailing = inner.match(/\s*$/)?.[0] || '';
+        const trimmed = inner.trim();
+        return trimmed ? `${leading}<u>${trimmed}</u>${trailing}` : inner;
+      }
+      case 's':
+      case 'del':
+      case 'strike': {
+        const inner = Array.from(el.childNodes).map(processNode).join('');
+        if (!inner) return '';
+        const leading = inner.match(/^\s*/)?.[0] || '';
+        const trailing = inner.match(/\s*$/)?.[0] || '';
+        const trimmed = inner.trim();
+        return trimmed ? `${leading}~~${trimmed}~~${trailing}` : inner;
+      }
+      case 'mark': {
+        const inner = Array.from(el.childNodes).map(processNode).join('');
+        const trimmed = inner.trim();
+        return trimmed ? `<mark>${trimmed}</mark>` : inner;
+      }
+      case 'code': {
+        const text = el.textContent || '';
+        return text ? `\`${text}\`` : '';
+      }
+      case 'sub':
+        return `<sub>${el.textContent || ''}</sub>`;
+      case 'sup':
+        return `<sup>${el.textContent || ''}</sup>`;
+      case 'br':
+        return '\n';
+      default:
+        return Array.from(el.childNodes).map(processNode).join('');
+    }
+  }
+
+  const children = Array.from(doc.body.childNodes);
+  const chunks: string[] = [];
+  let sliceStart = typeof performance !== 'undefined' ? performance.now() : 0;
+
+  for (let i = 0; i < children.length; i++) {
+    chunks.push(processNode(children[i]));
+    if (i % 40 === 39 && typeof performance !== 'undefined' && performance.now() - sliceStart > 12) {
+      await yieldToMain();
+      sliceStart = performance.now();
+    }
+  }
+
+  return chunks
+    .join('')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 // Convert CSV/TSV text into formatted markdown table
 export function csvToMarkdownTable(csvText: string, delimiter: string = ','): string {
   const lines = csvText.split(/\r?\n/).filter(line => line.trim().length > 0);
@@ -354,22 +521,28 @@ export async function parsePdfDocument(
     const pdfDoc = await loadingTask.promise;
     const numPages = pdfDoc.numPages;
     const pageTexts: string[] = [];
+    let sliceStart = typeof performance !== 'undefined' ? performance.now() : 0;
 
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
       try {
         if (onProgress && (pageNum % 2 === 0 || pageNum === 1 || pageNum === numPages)) {
           const pct = Math.round((pageNum / numPages) * 100);
           onProgress(`Extracting text from PDF page ${pageNum} of ${numPages}...`, pct);
-          // Cooperative yield to keep browser event loop responsive
-          await new Promise(r => setTimeout(r, 0));
         }
 
         const page = await pdfDoc.getPage(pageNum);
         const textContent = await page.getTextContent();
+        page.cleanup();
         
         // Group items by vertical position (Y coordinate) to reconstruct lines and tables
         const items = textContent.items as Array<{ str: string; transform?: number[] }>;
-        if (items.length === 0) continue;
+        if (items.length === 0) {
+          if (typeof performance !== 'undefined' && performance.now() - sliceStart > 12) {
+            await yieldToMain();
+            sliceStart = performance.now();
+          }
+          continue;
+        }
 
         const linesMap = new Map<number, Array<{ x: number; str: string }>>();
         for (const item of items) {
@@ -404,6 +577,11 @@ export async function parsePdfDocument(
       } catch (pageErr) {
         console.warn(`Error reading PDF page ${pageNum}:`, pageErr);
       }
+
+      if (typeof performance !== 'undefined' && performance.now() - sliceStart > 12) {
+        await yieldToMain();
+        sliceStart = performance.now();
+      }
     }
 
     if (pageTexts.length > 0) {
@@ -416,7 +594,7 @@ export async function parsePdfDocument(
     console.warn('pdfjs-dist parsing error, falling back to binary stream extractor:', err);
   }
 
-  // Fallback: extract text from PDF binary streams
+  // Fallback: extract text from PDF binary streams (size-capped to prevent UI lockups)
   const fallbackText = extractTextFromPdfStream(arrayBuffer);
   return {
     content: fallbackText || '# PDF Document\n\n[Text-based PDF content extracted]',
@@ -424,10 +602,11 @@ export async function parsePdfDocument(
   };
 }
 
-// Fallback text extractor from raw PDF stream
+// Fallback text extractor from raw PDF stream (strictly capped to prevent main-thread hangs)
 export function extractTextFromPdfStream(buffer: ArrayBuffer): string {
   try {
-    const bytes = new Uint8Array(buffer);
+    const maxBytes = Math.min(buffer.byteLength, 2 * 1024 * 1024);
+    const bytes = new Uint8Array(buffer, 0, maxBytes);
     let str = '';
     const chunk = 8192;
     for (let i = 0; i < bytes.length; i += chunk) {
@@ -435,11 +614,13 @@ export function extractTextFromPdfStream(buffer: ArrayBuffer): string {
     }
 
     const textPieces: string[] = [];
-    const btRegex = /BT[\s\S]*?ET/g;
+    const btRegex = /BT[\s\S]{1,16000}?ET/g;
     let match;
-    while ((match = btRegex.exec(str)) !== null) {
+    let count = 0;
+    while ((match = btRegex.exec(str)) !== null && count < 1500) {
+      count++;
       const block = match[0];
-      const strMatches = block.match(/\(([^)]+)\)/g);
+      const strMatches = block.match(/\(([^)]{1,500})\)/g);
       if (strMatches) {
         const line = strMatches.map(s => s.slice(1, -1).replace(/\\([()\\])/g, '$1')).join(' ');
         if (line.trim().length > 0) {
@@ -517,16 +698,16 @@ export async function parseImportedDocument(
           "r[style-name='Emphasis'] => em",
         ],
         convertImage: mammoth.images.imgElement((image: any) => {
-          return image.read("base64").then((imageBuffer: string) => {
+          return image.read("base64").then(async (imageBuffer: string) => {
             try {
               const byteCharacters = atob(imageBuffer);
-              const byteNumbers = new Array(byteCharacters.length);
+              const byteArray = new Uint8Array(byteCharacters.length);
               for (let i = 0; i < byteCharacters.length; i++) {
-                byteNumbers[i] = byteCharacters.charCodeAt(i);
+                byteArray[i] = byteCharacters.charCodeAt(i);
               }
-              const byteArray = new Uint8Array(byteNumbers);
               const blob = new Blob([byteArray], { type: image.contentType });
               const blobUrl = URL.createObjectURL(blob);
+              await yieldToMain();
               return { src: blobUrl };
             } catch {
               return { src: "data:" + image.contentType + ";base64," + imageBuffer };
@@ -539,7 +720,8 @@ export async function parseImportedDocument(
       try {
         const htmlResult = await mammoth.convertToHtml({ arrayBuffer }, mammothOptions);
         if (htmlResult && htmlResult.value && htmlResult.value.length > 30) {
-          content = htmlToMarkdown(htmlResult.value);
+          await yieldToMain();
+          content = await htmlToMarkdownAsync(htmlResult.value);
         } else {
           const rawResult = await mammoth.extractRawText({ arrayBuffer });
           content = rawResult.value || '';

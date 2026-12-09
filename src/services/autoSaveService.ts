@@ -1,15 +1,36 @@
 import { AutoSaveDraft } from '../types';
+import {
+  AUTOSAVE_DOCX_KEY,
+  saveDocxBufferToIndexedDB,
+  loadDocxBufferFromIndexedDB,
+  deleteDocxBufferFromIndexedDB,
+} from './docxStorageService';
 
 const AUTOSAVE_STORAGE_KEY = 'chinghams_docuverify_autosave_draft';
+const MAX_LOCALSTORAGE_TEXT_CHARS = 1_500_000;
 
 export const saveDraftToLocalStorage = (draft: AutoSaveDraft): boolean => {
   try {
-    localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(draft));
+    // Avoid blocking main thread with huge synchronous string serialization if document > 1.5M chars
+    const safeDraft: AutoSaveDraft =
+      draft.content.length > MAX_LOCALSTORAGE_TEXT_CHARS
+        ? { ...draft, content: draft.content.slice(0, MAX_LOCALSTORAGE_TEXT_CHARS) }
+        : draft;
+    localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(safeDraft));
     return true;
   } catch (err) {
     console.warn('Unable to auto-save to localStorage (quota or disabled):', err);
     return false;
   }
+};
+
+export const saveAutoSaveDocxBinary = async (buffer: ArrayBuffer | null | undefined): Promise<boolean> => {
+  if (!buffer || buffer.byteLength === 0) return false;
+  return saveDocxBufferToIndexedDB(AUTOSAVE_DOCX_KEY, buffer);
+};
+
+export const loadAutoSaveDocxBinary = async (): Promise<ArrayBuffer | null> => {
+  return loadDocxBufferFromIndexedDB(AUTOSAVE_DOCX_KEY);
 };
 
 export const loadDraftFromLocalStorage = (): AutoSaveDraft | null => {
@@ -30,6 +51,7 @@ export const loadDraftFromLocalStorage = (): AutoSaveDraft | null => {
 export const clearDraftFromLocalStorage = (): void => {
   try {
     localStorage.removeItem(AUTOSAVE_STORAGE_KEY);
+    void deleteDocxBufferFromIndexedDB(AUTOSAVE_DOCX_KEY);
   } catch (err) {
     console.warn('Failed to clear auto-saved draft:', err);
   }

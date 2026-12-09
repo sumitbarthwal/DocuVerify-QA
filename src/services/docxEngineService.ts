@@ -490,12 +490,20 @@ function unescapeXml(str: string): string {
     .replace(/&amp;/g, '&');
 }
 
+function normalizeDocxComparable(str: string): string {
+  return str
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"');
+}
+
 function patchParagraphSplitRuns(
   xmlContent: string,
   oldText: string,
   newText: string
 ): { xml: string; changed: boolean } {
   let changed = false;
+  const normalizedOld = normalizeDocxComparable(oldText);
 
   const updatedXml = xmlContent.replace(/<w:p(?:\s+[^>]*)?>[\s\S]*?<\/w:p>/g, (paraXml) => {
     const tNodes: Array<{
@@ -521,27 +529,40 @@ function patchParagraphSplitRuns(
       joined += decoded;
     }
 
-    if (tNodes.length === 0 || !joined.includes(oldText)) {
+    if (tNodes.length === 0) {
       return paraXml;
+    }
+
+    // Try exact match first, then normalized smart-quote / nbsp match (1:1 character length preserved)
+    let searchHaystack = joined;
+    let searchNeedle = oldText;
+    if (!searchHaystack.includes(searchNeedle)) {
+      const normJoined = normalizeDocxComparable(joined);
+      if (normJoined.length === joined.length && normJoined.includes(normalizedOld)) {
+        searchHaystack = normJoined;
+        searchNeedle = normalizedOld;
+      } else {
+        return paraXml;
+      }
     }
 
     // Apply all non-overlapping occurrences from right to left so plain offsets stay valid
     const occurrences: number[] = [];
     let searchPos = 0;
-    while (searchPos <= joined.length - oldText.length) {
-      const found = joined.indexOf(oldText, searchPos);
+    while (searchPos <= searchHaystack.length - searchNeedle.length) {
+      const found = searchHaystack.indexOf(searchNeedle, searchPos);
       if (found === -1) break;
       occurrences.push(found);
-      searchPos = found + oldText.length;
+      searchPos = found + searchNeedle.length;
     }
     if (occurrences.length === 0) return paraXml;
 
-    // Clone mutable decoded fragments per <w:t> node
+    // Clone mutable decoded fragments per <w:t> node (preserves enclosing <w:r><w:rPr>...</w:rPr>)
     const nodeTexts = tNodes.map((n) => n.decoded);
 
     for (let k = occurrences.length - 1; k >= 0; k--) {
       const matchStart = occurrences[k];
-      const matchEnd = matchStart + oldText.length;
+      const matchEnd = matchStart + searchNeedle.length;
 
       let firstIdx = -1;
       for (let i = 0; i < tNodes.length; i++) {
@@ -563,7 +584,7 @@ function patchParagraphSplitRuns(
       }
     }
 
-    // Rebuild paragraph XML from right to left using updated <w:t> contents
+    // Rebuild paragraph XML from right to left using updated <w:t> contents while retaining <w:rPr>
     let rebuiltPara = paraXml;
     for (let i = tNodes.length - 1; i >= 0; i--) {
       if (nodeTexts[i] === tNodes[i].decoded) continue;
@@ -584,7 +605,7 @@ function patchParagraphSplitRuns(
 /**
  * Patches text inside an existing DOCX arrayBuffer across document.xml, headers,
  * footers, and footnotes while retaining 100% of styles, formatting, embedded media,
- * tables, and margins.
+ * tables, and margins. Never modifies XML tag names or attributes.
  */
 export async function patchDocxArrayBuffer(
   buffer: ArrayBuffer,
@@ -610,21 +631,17 @@ export async function patchDocxArrayBuffer(
 
       let xmlContent = await file.async('text');
       let fileModified = false;
+      let opCount = 0;
 
       for (const { oldText, newText } of replacements) {
         if (!oldText || oldText === newText) continue;
 
-        const escapedOld = escapeXml(oldText);
-        const escapedNew = escapeXml(newText);
-
-        // 1. Direct XML-escaped match inside single <w:t> / XML
-        if (xmlContent.includes(escapedOld)) {
-          xmlContent = xmlContent.split(escapedOld).join(escapedNew);
-          fileModified = true;
-          continue;
+        opCount++;
+        if (opCount % 25 === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
         }
 
-        // 2. Paragraph-level split-run matching (handles words split across <w:r><w:t> runs by Word)
+        // 1. Safe paragraph-level <w:t> run matching (preserves all <w:rPr> and <w:pPr> tags & XML attributes)
         const splitRunResult = patchParagraphSplitRuns(xmlContent, oldText, newText);
         if (splitRunResult.changed) {
           xmlContent = splitRunResult.xml;
@@ -632,12 +649,14 @@ export async function patchDocxArrayBuffer(
           continue;
         }
 
-        // 3. Whitespace-flexible match within single <w:t> tags (never crossing XML tag boundaries)
+        // 2. Fallback: Whitespace-flexible match strictly inside single <w:t>...</w:t> body text
         try {
+          const escapedOld = escapeXml(oldText);
+          const escapedNew = escapeXml(newText);
           const escapedRegexStr = escapedOld
             .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
             .replace(/\s+/g, '\\s+');
-          const regex = new RegExp(`(>[^<]*?)${escapedRegexStr}([^<]*?<\\/w:t>)`, 'g');
+          const regex = new RegExp(`(<w:t(?:\\s+[^>]*)?>[^<]*?)${escapedRegexStr}([^<]*?<\\/w:t>)`, 'g');
           if (regex.test(xmlContent)) {
             xmlContent = xmlContent.replace(regex, `$1${escapedNew}$2`);
             fileModified = true;
@@ -660,12 +679,25 @@ export async function patchDocxArrayBuffer(
     return await zip.generateAsync({
       type: 'arraybuffer',
       compression: 'DEFLATE',
-      compressionOptions: { level: 6 }
+      compressionOptions: { level: 5 }
     });
   } catch (err) {
     console.warn('Docx patching encountered issue, returning original:', err);
     return buffer;
   }
+}
+
+/**
+ * Syncs direct paragraph-level edits from the interactive Word editor back into the DOCX ZIP
+ * while keeping original fonts, colors, tables, styles, margins, and media untouched.
+ */
+export async function syncParagraphEditsInDocx(
+  buffer: ArrayBuffer,
+  edits: Array<{ oldText: string; newText: string }>
+): Promise<ArrayBuffer> {
+  const validEdits = edits.filter(e => e.oldText && e.oldText !== e.newText);
+  if (validEdits.length === 0) return buffer;
+  return patchDocxArrayBuffer(buffer, validEdits);
 }
 
 /**
@@ -691,7 +723,7 @@ export async function updateDocxHeaderFooter(
           if (/<w:t(?:\s+[^>]*)?>[\s\S]*?<\/w:t>/i.test(xml)) {
             // Replace first text run with new header and empty out subsequent ones in same paragraph
             let replacedFirst = false;
-            xml = xml.replace(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/gi, (match) => {
+            xml = xml.replace(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/gi, () => {
               if (!replacedFirst) {
                 replacedFirst = true;
                 return `<w:t xml:space="preserve">${escapeXml(newHeader)}</w:t>`;
@@ -723,7 +755,7 @@ export async function updateDocxHeaderFooter(
           let xml = await zip.file(ff)!.async('text');
           if (/<w:t(?:\s+[^>]*)?>[\s\S]*?<\/w:t>/i.test(xml)) {
             let replacedFirst = false;
-            xml = xml.replace(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/gi, (match) => {
+            xml = xml.replace(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/gi, () => {
               if (!replacedFirst) {
                 replacedFirst = true;
                 return `<w:t xml:space="preserve">${escapeXml(newFooter)}</w:t>`;
@@ -752,7 +784,7 @@ export async function updateDocxHeaderFooter(
     return await zip.generateAsync({
       type: 'arraybuffer',
       compression: 'DEFLATE',
-      compressionOptions: { level: 6 }
+      compressionOptions: { level: 5 }
     });
   } catch (err) {
     console.warn('Docx header/footer update encountered issue:', err);
@@ -762,7 +794,7 @@ export async function updateDocxHeaderFooter(
 
 /**
  * Renders DOCX arrayBuffer into a DOM container with authentic Microsoft Word pages,
- * complete with headers, footers, tables, images, and page breaks.
+ * complete with original fonts, page widths/orientations, headers, footers, tables, images, and page breaks.
  */
 export async function renderDocxInContainer(
   buffer: ArrayBuffer,
@@ -772,13 +804,20 @@ export async function renderDocxInContainer(
   return await docxPreview.renderAsync(buffer, bodyContainer, styleContainer, {
     className: 'docx',
     inWrapper: true,
+    hideWrapperOnPrint: false,
+    ignoreWidth: false,
+    ignoreHeight: false,
+    ignoreFonts: false,
     breakPages: true,
+    experimental: true,
+    trimXmlDeclaration: true,
     renderHeaders: true,
     renderFooters: true,
     renderFootnotes: true,
     renderEndnotes: true,
-    useBase64URL: true,
-    ignoreFonts: false,
+    renderChanges: false,
+    renderComments: false,
+    useBase64URL: false,
   });
 }
 

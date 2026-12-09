@@ -35,6 +35,7 @@ import {
   applyCategoryFixes, 
   DEFAULT_RULE_CONFIG 
 } from './services/qaEngine';
+import { runQAInBackground } from './services/qaWorkerClient';
 import { SAMPLE_REPORTS } from './services/sampleReports';
 import { printAuditCertificate } from './services/exportService';
 import { 
@@ -53,14 +54,18 @@ import {
   createStandardDocxPackage,
   updateDocxHeaderFooter
 } from './services/docxEngineService';
+import { DocxInPlacePatchSignal } from './components/WordDocumentViewer';
 import { 
   saveDraftToLocalStorage, 
+  saveAutoSaveDocxBinary,
+  loadAutoSaveDocxBinary,
   loadDraftFromLocalStorage, 
   clearDraftFromLocalStorage 
 } from './services/autoSaveService';
 import { 
   getRecentWorkedFiles, 
   saveRecentWorkedFile, 
+  loadRecentFileDocxBuffer,
   deleteRecentWorkedFile, 
   clearAllRecentFiles 
 } from './services/recentFilesService';
@@ -124,6 +129,8 @@ export default function App() {
   // Original DOCX array buffer & extracted images for authentic Microsoft Word preview and export
   const [docxBuffer, setDocxBuffer] = useState<ArrayBuffer | null>(null);
   const [documentImages, setDocumentImages] = useState<Array<{ name: string; dataUrl: string }>>([]);
+  const [inPlacePatchSignal, setInPlacePatchSignal] = useState<DocxInPlacePatchSignal | null>(null);
+  const patchTokenRef = useRef<number>(0);
 
   // Track session resolution metrics for the visual progress bar
   const [sessionResolvedCount, setSessionResolvedCount] = useState<number>(0);
@@ -167,19 +174,45 @@ export default function App() {
 
   // Debounce QA engine execution on heavy documents to guarantee silky-smooth typing with zero frame drops
   const [debouncedContent, setDebouncedContent] = useState(content);
+  const [qaResult, setQaResult] = useState<{ issues: QAIssue[]; stats: ReportStats }>(() =>
+    runFullDocumentQA(SAMPLE_REPORTS[0].content, ruleConfig)
+  );
+  const [isQaScanning, setIsQaScanning] = useState<boolean>(false);
 
   useEffect(() => {
-    // Immediate for small documents (< 20,000 characters), slight debounce (180ms) for massive multi-page documents
-    const delay = content.length > 20000 ? 180 : 20;
+    // Immediate for small documents (< 20,000 characters), smooth debounce (220ms) for massive multi-page documents
+    const delay = content.length > 20000 ? 220 : 40;
     const timer = setTimeout(() => {
       setDebouncedContent(content);
     }, delay);
     return () => clearTimeout(timer);
   }, [content]);
 
-  // Run QA Engine whenever debounced content or configuration changes
-  const qaResult = useMemo(() => {
-    return runFullDocumentQA(debouncedContent, ruleConfig);
+  // Execute QA Engine off the main thread in dedicated Web Worker whenever debounced content or config changes
+  useEffect(() => {
+    let cancelled = false;
+    setIsQaScanning(true);
+
+    const job = runQAInBackground(debouncedContent, ruleConfig);
+    job.promise
+      .then((result) => {
+        if (!cancelled && result) {
+          setQaResult(result);
+        }
+      })
+      .catch((err) => {
+        console.warn('Background QA worker notice:', err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsQaScanning(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      job.cancel();
+    };
   }, [debouncedContent, ruleConfig]);
 
   // Combine offline deterministic issues with online AI findings
@@ -301,13 +334,21 @@ export default function App() {
         setSessionBaselineTotal(savedDraft.sessionBaselineTotal || 0);
         setAutoSaveTimestamp(savedDraft.timestamp);
 
-        createStandardDocxPackage(savedDraft.content, {
-          title: (savedDraft.filename || 'Document').replace(/\.[^/.]+$/, ''),
-          headerText: savedDraft.headerText,
-          footerText: savedDraft.footerText,
-        }).then((buf) => {
-          setDocxBuffer(buf);
-        }).catch(() => {});
+        loadAutoSaveDocxBinary()
+          .then((storedBuf) => {
+            if (storedBuf) {
+              setDocxBuffer(storedBuf);
+              return;
+            }
+            return createStandardDocxPackage(savedDraft.content, {
+              title: (savedDraft.filename || 'Document').replace(/\.[^/.]+$/, ''),
+              headerText: savedDraft.headerText,
+              footerText: savedDraft.footerText,
+            }).then((buf) => {
+              setDocxBuffer(buf);
+            });
+          })
+          .catch(() => {});
 
         showToast('Auto-saved audit draft restored from your last session');
         return;
@@ -339,7 +380,7 @@ export default function App() {
   }, []);
 
   // -------------------------------------------------------------
-  // AUTO-SAVE: Debounced persistence on content/metrics updates
+  // AUTO-SAVE: Debounced persistence on content/metrics/binary updates
   // -------------------------------------------------------------
   useEffect(() => {
     if (!initialMounted.current) return;
@@ -355,9 +396,10 @@ export default function App() {
         headerText,
         footerText,
       });
+      void saveAutoSaveDocxBinary(docxBuffer);
       setAutoSaveTimestamp(now);
 
-      // Also keep recent worked files in sync
+      // Also keep recent worked files + authentic binary in sync
       const updatedList = saveRecentWorkedFile({
         filename,
         content,
@@ -367,12 +409,13 @@ export default function App() {
         format: filename.split('.').pop()?.toUpperCase() || 'DOCX',
         headerText,
         footerText,
+        docxBuffer,
       });
       setRecentFiles(updatedList);
-    }, 600);
+    }, 900);
 
     return () => clearTimeout(timer);
-  }, [content, filename, sessionResolvedCount, sessionBaselineTotal, stats.qualityScore, issues.length, headerText, footerText]);
+  }, [content, filename, docxBuffer, sessionResolvedCount, sessionBaselineTotal, stats.qualityScore, issues.length, headerText, footerText]);
 
   // Sample report selection
   const handleSelectSample = (sample: SampleReport) => {
@@ -409,9 +452,9 @@ export default function App() {
   };
 
   // -------------------------------------------------------------
-  // RECENT FILES: Quick Load, Rework, View, Download
+  // RECENT FILES: Quick Load, Rework, View, Download (preserving authentic .docx binary via IndexedDB)
   // -------------------------------------------------------------
-  const handleQuickLoadRecent = (file: RecentFileRecord) => {
+  const handleQuickLoadRecent = async (file: RecentFileRecord) => {
     setContent(file.content);
     setFilename(file.filename);
     if (file.headerText) setHeaderText(file.headerText);
@@ -422,13 +465,21 @@ export default function App() {
     setSessionResolvedCount(file.resolvedCount || 0);
     setSessionBaselineTotal(file.issuesCount || 0);
 
-    createStandardDocxPackage(file.content, {
-      title: file.filename.replace(/\.[^/.]+$/, ''),
-      headerText: file.headerText,
-      footerText: file.footerText,
-    }).then((buf) => {
-      setDocxBuffer(buf);
-    }).catch(() => {});
+    try {
+      const storedBinary = await loadRecentFileDocxBuffer(file);
+      if (storedBinary) {
+        setDocxBuffer(storedBinary);
+      } else {
+        const generated = await createStandardDocxPackage(file.content, {
+          title: file.filename.replace(/\.[^/.]+$/, ''),
+          headerText: file.headerText,
+          footerText: file.footerText,
+        });
+        setDocxBuffer(generated);
+      }
+    } catch {
+      // ignore fallback error
+    }
 
     // Bump to top of recent files
     const updated = saveRecentWorkedFile(file);
@@ -436,7 +487,7 @@ export default function App() {
     showToast(`Quick loaded: ${file.filename}`);
   };
 
-  const handleReworkRecent = (file: RecentFileRecord) => {
+  const handleReworkRecent = async (file: RecentFileRecord) => {
     setContent(file.content);
     setFilename(file.filename);
     if (file.headerText) setHeaderText(file.headerText);
@@ -448,13 +499,21 @@ export default function App() {
     setSessionResolvedCount(0);
     setSessionBaselineTotal(0);
 
-    createStandardDocxPackage(file.content, {
-      title: file.filename.replace(/\.[^/.]+$/, ''),
-      headerText: file.headerText,
-      footerText: file.footerText,
-    }).then((buf) => {
-      setDocxBuffer(buf);
-    }).catch(() => {});
+    try {
+      const storedBinary = await loadRecentFileDocxBuffer(file);
+      if (storedBinary) {
+        setDocxBuffer(storedBinary);
+      } else {
+        const generated = await createStandardDocxPackage(file.content, {
+          title: file.filename.replace(/\.[^/.]+$/, ''),
+          headerText: file.headerText,
+          footerText: file.footerText,
+        });
+        setDocxBuffer(generated);
+      }
+    } catch {
+      // ignore fallback error
+    }
 
     const updated = saveRecentWorkedFile(file);
     setRecentFiles(updated);
@@ -462,12 +521,13 @@ export default function App() {
     showToast(`Rework mode active: Fresh QA audit ready for ${file.filename}`);
   };
 
-  const handleViewRecent = (file: RecentFileRecord) => {
+  const handleViewRecent = (_file: RecentFileRecord) => {
     setRecentModalOpen(true);
   };
 
-  const handleDownloadRecent = (file: RecentFileRecord) => {
-    exportToWordDocument(file.content, file.filename);
+  const handleDownloadRecent = async (file: RecentFileRecord) => {
+    const storedBinary = await loadRecentFileDocxBuffer(file);
+    await exportToWordDocument(file.content, file.filename, file.headerText, file.footerText, storedBinary);
     showToast(`Downloaded Word document for ${file.filename}`);
   };
 
@@ -535,7 +595,7 @@ export default function App() {
         setFooterText('');
       }
 
-      // Track in recent files
+      // Track in recent files + retain authentic binary in IndexedDB
       const updated = saveRecentWorkedFile({
         filename: result.filename,
         content: result.content,
@@ -543,8 +603,15 @@ export default function App() {
         issuesCount: 0,
         resolvedCount: 0,
         format: result.format,
+        headerText: result.headerText,
+        footerText: result.footerText,
+        docxBuffer: result.rawDocxBuffer || null,
       });
       setRecentFiles(updated);
+
+      if (result.rawDocxBuffer) {
+        void saveAutoSaveDocxBinary(result.rawDocxBuffer);
+      }
 
       const headerInfo = result.headerText ? ' with original running headers/footers' : '';
       showToast(`Imported ${result.filename} (${result.format}, ${result.wordCount} words)${headerInfo}`);
@@ -558,16 +625,22 @@ export default function App() {
     }
   };
 
-  // Apply single fix
+  // Apply single fix (patches OpenXML and live Word DOM in-place without wiping layout)
   const handleApplyIssue = async (issue: QAIssue) => {
     const updated = applySingleFix(content, issue);
     updateContentWithHistory(updated);
     if (docxBuffer && issue.originalText && issue.suggestedText) {
       try {
-        const patched = await patchDocxArrayBuffer(docxBuffer, [{
+        const replacements = [{
           oldText: issue.originalText,
           newText: issue.suggestedText,
-        }]);
+        }];
+        const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+        setInPlacePatchSignal({
+          token: ++patchTokenRef.current,
+          replacements,
+          resultBuffer: patched,
+        });
         setDocxBuffer(patched);
       } catch (e) {
         console.warn('Could not patch docx buffer:', e);
@@ -585,10 +658,16 @@ export default function App() {
       updateContentWithHistory(updated);
       if (docxBuffer && issue.originalText) {
         try {
-          const patched = await patchDocxArrayBuffer(docxBuffer, [{
+          const replacements = [{
             oldText: issue.originalText,
             newText: customText,
-          }]);
+          }];
+          const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+          setInPlacePatchSignal({
+            token: ++patchTokenRef.current,
+            replacements,
+            resultBuffer: patched,
+          });
           setDocxBuffer(patched);
         } catch (e) {
           console.warn('Could not patch docx buffer:', e);
@@ -642,6 +721,11 @@ export default function App() {
       if (docxBuffer && replacements.length > 0) {
         try {
           const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+          setInPlacePatchSignal({
+            token: ++patchTokenRef.current,
+            replacements,
+            resultBuffer: patched,
+          });
           setDocxBuffer(patched);
         } catch (e) {
           console.warn('Could not patch docx buffer:', e);
@@ -663,6 +747,11 @@ export default function App() {
       if (docxBuffer && replacements.length > 0) {
         try {
           const patched = await patchDocxArrayBuffer(docxBuffer, replacements);
+          setInPlacePatchSignal({
+            token: ++patchTokenRef.current,
+            replacements,
+            resultBuffer: patched,
+          });
           setDocxBuffer(patched);
         } catch (e) {
           console.warn('Could not patch docx buffer:', e);
@@ -812,6 +901,7 @@ export default function App() {
             footerText={footerText}
             docxBuffer={docxBuffer}
             onDocxBufferChange={setDocxBuffer}
+            inPlacePatchSignal={inPlacePatchSignal}
             images={documentImages}
             onOpenHeaderFooterModal={() => setHeaderFooterModalOpen(true)}
             onApplyFix={handleApplyIssue}
@@ -823,6 +913,7 @@ export default function App() {
             onApplyAllVerified={handleApplyAllVerified}
             onTriggerAiScan={handleTriggerAiScan}
             isAiScanning={isAiScanning}
+            isQaScanning={isQaScanning}
             canUndo={historyIndex > 0}
             canRedo={historyIndex < history.length - 1}
             onUndo={handleUndo}

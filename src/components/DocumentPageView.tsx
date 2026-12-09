@@ -61,7 +61,7 @@ import {
 } from 'lucide-react';
 import { FloatingFixBox } from './FloatingFixBox';
 import { DocumentPhotoViewer } from './DocumentPhotoViewer';
-import { WordDocumentViewer } from './WordDocumentViewer';
+import { WordDocumentViewer, DocxInPlacePatchSignal } from './WordDocumentViewer';
 import { createStandardDocxPackage, downloadDocxFile } from '../services/docxEngineService';
 import { autoFormatDocumentText } from '../services/uniformityRules';
 
@@ -79,6 +79,7 @@ export interface DocumentPageViewProps {
   footerText?: string;
   docxBuffer?: ArrayBuffer | null;
   onDocxBufferChange?: (buffer: ArrayBuffer) => void;
+  inPlacePatchSignal?: DocxInPlacePatchSignal | null;
   images?: Array<{ name: string; dataUrl: string }>;
   onOpenHeaderFooterModal?: () => void;
   onApplyFix?: (issue: QAIssue) => void;
@@ -89,6 +90,7 @@ export interface DocumentPageViewProps {
   onApplyAllVerified?: () => void;
   onTriggerAiScan?: () => void;
   isAiScanning?: boolean;
+  isQaScanning?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
@@ -243,6 +245,7 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   footerText,
   docxBuffer,
   onDocxBufferChange,
+  inPlacePatchSignal,
   images,
   onOpenHeaderFooterModal,
   onApplyFix,
@@ -253,6 +256,7 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   onApplyAllVerified,
   onTriggerAiScan,
   isAiScanning = false,
+  isQaScanning = false,
   canUndo = false,
   canRedo = false,
   onUndo,
@@ -272,6 +276,8 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   const [showBreakGuides, setShowBreakGuides] = useState<boolean>(true);
   const [showMarginGuides, setShowMarginGuides] = useState<boolean>(false);
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const [docxTotalPages, setDocxTotalPages] = useState<number>(1);
+  const [docxNaturalWidth, setDocxNaturalWidth] = useState<number>(816);
   const [spreadIndex, setSpreadIndex] = useState<number>(0);
 
   // In-Page Direct Editing State
@@ -332,8 +338,26 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
     return base;
   }, [paperSize, margins]);
 
-  // Split document into discrete pages
-  const pages = useMemo(() => splitContentIntoPages(content, linesPerPage), [content, linesPerPage]);
+  const isAuthenticDocxView = Boolean(docxBuffer && viewMode !== 'read-mode' && viewMode !== 'web-layout');
+
+  // Split document into discrete pages only when fallback Markdown pagination is visible
+  const pages = useMemo(() => {
+    if (isAuthenticDocxView) {
+      return [{
+        pageNumber: 1,
+        content: '',
+        startOffset: 0,
+        endOffset: content.length,
+        startLine: 1,
+        endLine: 1,
+        title: 'Document',
+        lineCount: 0,
+        wordCount: stats.wordCount,
+        isOverflow: false,
+      }];
+    }
+    return splitContentIntoPages(content, linesPerPage);
+  }, [content, linesPerPage, isAuthenticDocxView, stats.wordCount]);
 
   // Compute 2-page book spread pairs for Read Mode
   const spreadPairs = useMemo(() => {
@@ -356,7 +380,8 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
 
   // Zoom scale calculations for unclipped, scrollable rendering
   const scale = zoomLevel / 100;
-  const scaledWidth = Math.round(paperDimensions.width * scale);
+  const effectiveDocWidth = isAuthenticDocxView ? docxNaturalWidth : paperDimensions.width;
+  const scaledWidth = Math.round(effectiveDocWidth * scale);
 
   const handlePageContainerScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (rulerScrollRef.current) {
@@ -365,9 +390,9 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
   };
 
   const handleFitToWidth = () => {
-    if (!pageContainerRef.current) return;
-    const containerWidth = pageContainerRef.current.clientWidth - 48; // padding margin
-    const optimalZoom = Math.min(140, Math.max(60, Math.floor((containerWidth / paperDimensions.width) * 100)));
+    const containerEl = pageContainerRef.current;
+    const availWidth = containerEl ? containerEl.clientWidth - 48 : 760;
+    const optimalZoom = Math.min(140, Math.max(60, Math.floor((availWidth / effectiveDocWidth) * 100)));
     setZoomLevel(optimalZoom);
     showStatusNotice(`Zoom adjusted to fit page width (${optimalZoom}%)`);
   };
@@ -1429,58 +1454,71 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
       {/* ========================================================================= */}
       {/* 4. MAIN DOCUMENT CANVAS ("WORD DESK")                                     */}
       {/* ========================================================================= */}
-      <div 
-        ref={pageContainerRef}
-        onScroll={handlePageContainerScroll}
-        className="flex-1 overflow-x-auto overflow-y-auto p-2 sm:p-4 md:p-6 scroll-smooth bg-[#f3f2f1] relative select-text"
-        onClick={() => {
-          if (activePopoverIssue) {
-            setActivePopoverIssue(null);
-            setTargetRect(null);
-            onSelectIssue(null);
-          }
-        }}
-      >
+      {isAuthenticDocxView ? (
+        <div
+          ref={pageContainerRef}
+          className="flex-1 overflow-hidden bg-[#f3f2f1] relative flex flex-col select-text"
+          onClick={() => {
+            if (activePopoverIssue) {
+              setActivePopoverIssue(null);
+              setTargetRect(null);
+              onSelectIssue(null);
+            }
+          }}
+        >
+          <WordDocumentViewer
+            docxBuffer={docxBuffer || null}
+            onDocxBufferChange={onDocxBufferChange}
+            inPlacePatchSignal={inPlacePatchSignal}
+            issues={issues}
+            selectedIssueId={selectedIssueId}
+            onSelectIssue={(issue, rect) => {
+              onSelectIssue(issue.id);
+              setActivePopoverIssue(issue);
+              setTargetRect(rect);
+            }}
+            zoomLevel={zoomLevel}
+            onPageChange={(curr, total) => {
+              setCurrentPage(curr);
+              setDocxTotalPages(total);
+            }}
+            onNaturalWidthDetected={setDocxNaturalWidth}
+            onContentChange={(newText) => {
+              onChange(newText);
+            }}
+            onOpenHeaderFooterModal={onOpenHeaderFooterModal}
+            onApplyFix={handleApplyFixInternal}
+            headerText={headerText}
+            footerText={footerText}
+            isEditable={true}
+          />
+        </div>
+      ) : (
         <div 
-          style={{ minWidth: `${scaledWidth + 48}px` }}
-          className="w-full min-h-full flex flex-col items-center pb-24"
+          ref={pageContainerRef}
+          onScroll={handlePageContainerScroll}
+          className="flex-1 overflow-x-auto overflow-y-auto p-2 sm:p-4 md:p-6 scroll-smooth bg-[#f3f2f1] relative select-text"
+          onClick={() => {
+            if (activePopoverIssue) {
+              setActivePopoverIssue(null);
+              setTargetRect(null);
+              onSelectIssue(null);
+            }
+          }}
         >
           <div 
-            style={{ width: `${scaledWidth}px`, minWidth: `${scaledWidth}px` }}
-            className="flex flex-col items-center relative"
+            style={{ minWidth: `${scaledWidth + 48}px` }}
+            className="w-full min-h-full flex flex-col items-center pb-24"
           >
             <div 
-              style={{ transform: `scale(${scale})`, transformOrigin: 'top left', width: `${paperDimensions.width}px` }}
-              className="transition-transform duration-150 flex flex-col items-center"
+              style={{ width: `${scaledWidth}px`, minWidth: `${scaledWidth}px` }}
+              className="flex flex-col items-center relative"
             >
-          {/* VIEW: AUTHENTIC MICROSOFT WORD OPENXML ENGINE (PRIMARY WHEN DOCX BUFFER IS PRESENT) */}
-          {docxBuffer && viewMode !== 'read-mode' && viewMode !== 'web-layout' ? (
-            <div className="w-full flex flex-col items-center">
-              <WordDocumentViewer
-                docxBuffer={docxBuffer}
-                onDocxBufferChange={onDocxBufferChange}
-                issues={issues}
-                selectedIssueId={selectedIssueId}
-                onSelectIssue={(issue, rect) => {
-                  onSelectIssue(issue.id);
-                  setActivePopoverIssue(issue);
-                  setTargetRect(rect);
-                }}
-                zoomLevel={100}
-                onPageChange={(curr, total) => {
-                  setCurrentPage(curr);
-                }}
-                onContentChange={(newText) => {
-                  onChange(newText);
-                }}
-                onOpenHeaderFooterModal={onOpenHeaderFooterModal}
-                onApplyFix={handleApplyFixInternal}
-                headerText={headerText}
-                footerText={footerText}
-                isEditable={true}
-              />
-            </div>
-          ) : viewMode === 'read-mode' ? (
+              <div 
+                style={{ transform: `scale(${scale})`, transformOrigin: 'top left', width: `${paperDimensions.width}px` }}
+                className="transition-transform duration-150 flex flex-col items-center"
+              >
+            {viewMode === 'read-mode' ? (
             /* VIEW: READ MODE (TWO-PAGE SIDE-BY-SIDE BOOK SPREAD) */
             <div className="space-y-6 max-w-6xl w-full">
               {/* Spread Navigator */}
@@ -1861,10 +1899,11 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
               })}
             </div>
           )}
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      )}
 
       {/* ========================================================================= */}
       {/* 5. FLOATING FIX BOX ON TAPPED ISSUE                                       */}
@@ -1919,13 +1958,13 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
             >
               <ChevronLeft className="w-3 h-3" />
             </button>
-            <span className="font-semibold text-slate-800 px-1">
-              Page {currentPage} of {pages.length}
+            <span className="font-semibold text-slate-800 px-1 tabular-nums">
+              Page {currentPage} of {isAuthenticDocxView ? docxTotalPages : pages.length}
             </span>
             <button
               onClick={() => scrollToPage(currentPage + 1)}
-              disabled={currentPage >= pages.length}
-              className={`p-0.5 rounded ${currentPage >= pages.length ? 'text-slate-300 cursor-not-allowed' : 'text-slate-700 hover:bg-slate-100'}`}
+              disabled={currentPage >= (isAuthenticDocxView ? docxTotalPages : pages.length)}
+              className={`p-0.5 rounded ${currentPage >= (isAuthenticDocxView ? docxTotalPages : pages.length) ? 'text-slate-300 cursor-not-allowed' : 'text-slate-700 hover:bg-slate-100'}`}
               title="Next Page"
             >
               <ChevronRight className="w-3 h-3" />
@@ -1933,7 +1972,7 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
           </div>
 
           {/* Word Count */}
-          <div className="flex items-center gap-1 text-slate-600 hover:text-slate-900 cursor-pointer font-medium"
+          <div className="flex items-center gap-1 text-slate-600 hover:text-slate-900 cursor-pointer font-medium tabular-nums"
                title="Document Word Count">
             <FileText className="w-3 h-3 text-slate-400" />
             <span><strong>{stats.wordCount.toLocaleString()}</strong> words</span>
@@ -1944,14 +1983,20 @@ export const DocumentPageView: React.FC<DocumentPageViewProps> = ({
             English (United States)
           </span>
 
-          {/* Accessibility Indicator */}
-          <div className="hidden md:flex items-center gap-1 text-slate-600" title="Accessibility check: verified">
-            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-            <span>Accessibility: Good to go</span>
-          </div>
+          {/* Background QA status */}
+          {isQaScanning ? (
+            <div className="hidden md:flex items-center gap-1.5 text-blue-700 font-medium">
+              <span>Analyzing document...</span>
+            </div>
+          ) : (
+            <div className="hidden md:flex items-center gap-1 text-slate-600" title="Accessibility check: verified">
+              <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+              <span>Accessibility: Good to go</span>
+            </div>
+          )}
 
           {/* QA Verification Status */}
-          <div className="hidden lg:flex items-center gap-1">
+          <div className="hidden lg:flex items-center gap-1 tabular-nums">
             <span className={`w-2 h-2 rounded-full ${issues.length > 0 ? 'bg-rose-500' : 'bg-emerald-500'}`} />
             <span className="font-semibold text-slate-700">
               {issues.length > 0 ? `${issues.length} QA Alerts` : 'QA Verified'}

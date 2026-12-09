@@ -34,6 +34,7 @@ import {
   printAuditCertificate,
   markdownToStyledHtml
 } from '../services/documentFormatsService';
+import { WordDocumentViewer } from './WordDocumentViewer';
 
 export interface ExportPreviewModalProps {
   isOpen: boolean;
@@ -356,123 +357,122 @@ export const ExportPreviewModal: React.FC<ExportPreviewModalProps> = ({
                     <div className="w-5 h-5 bg-white text-[#185abd] font-bold rounded-xs flex items-center justify-center text-xs font-serif shadow-2xs">
                       W
                     </div>
-                    <div className="flex items-center gap-1.5 bg-[#0f4c81]/80 px-2 py-0.5 rounded-full border border-blue-300/30 text-[10px]">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    <div className="flex items-center gap-1.5 bg-[#0f4c81]/80 px-2 py-0.5 rounded border border-blue-300/30 text-[10px]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                       <span className="font-semibold text-blue-100">AutoSave</span>
                       <span className="text-emerald-300 font-bold">On</span>
                     </div>
                     <span className="font-bold text-xs ml-1 truncate max-w-xs">{filename} - Word</span>
-                    <span className="text-[10px] bg-[#0f4c81]/60 px-1.5 py-0.2 rounded text-blue-200">Saved</span>
+                    <span className="text-[10px] bg-[#0f4c81]/60 px-1.5 py-0.5 rounded text-blue-200">Saved</span>
                   </div>
 
                   <div className="flex items-center gap-2 text-blue-100 text-[11px]">
-                    <span className="hidden sm:inline bg-[#0f4c81] px-2 py-0.5 rounded border border-blue-300/30">
-                      Search (Alt+Q)
+                    <span className="bg-white/20 px-2 py-0.5 rounded text-white font-semibold">
+                      {docxBuffer ? 'Original Formatting Preserved' : 'Print Layout'}
                     </span>
-                    <span className="bg-white/20 px-2 py-0.5 rounded text-white font-semibold">Viewing</span>
                   </div>
                 </div>
 
-                {/* 2. MS Word Ribbon Bar */}
-                <div className="bg-white border-b border-[#e1dfdd] px-3 py-1.5 flex items-center justify-between text-xs select-none">
-                  <div className="flex items-center gap-3">
-                    <div className="flex items-center gap-1 border-r border-[#edebe9] pr-3 text-[#185abd] font-bold">
-                      <span>Home</span>
-                      <span className="text-slate-500 font-normal ml-2">Insert</span>
-                      <span className="text-slate-500 font-normal ml-2">Layout</span>
-                      <span className="text-slate-500 font-normal ml-2">Review</span>
-                      <span className="text-slate-500 font-normal ml-2">View</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-slate-700">
-                      <span className="font-semibold bg-[#f8f9fa] border border-[#d2d0ce] px-2 py-0.5 rounded text-[11px]">Calibri</span>
-                      <span className="font-bold bg-[#f8f9fa] border border-[#d2d0ce] px-1.5 py-0.5 rounded text-[11px]">11</span>
-                      <span className="font-bold px-1">B</span>
-                      <span className="italic px-1">I</span>
-                      <span className="underline px-1">U</span>
-                    </div>
-                  </div>
-                  <div className="text-[11px] text-slate-500 font-medium hidden sm:block">
-                    Margin: Normal (1.0") • Size: {paperSize.toUpperCase()}
-                  </div>
-                </div>
-
-                {/* 3. MS Word Horizontal Ruler */}
-                <div className="bg-[#f3f2f1] border-b border-[#d2d0ce] py-0.5 flex justify-center select-none">
-                  <div className="w-[740px] h-4 bg-white border border-[#d2d0ce] flex items-center text-[8px] font-mono text-slate-500 relative">
-                    <div className="w-16 h-full bg-[#e1dfdd] border-r border-[#8a8886]" />
-                    <div className="flex-1 h-full bg-white relative flex items-center">
-                      {[1, 2, 3, 4, 5, 6, 7].map((num) => (
-                        <div key={num} style={{ left: `${num * 88}px` }} className="absolute flex flex-col items-center">
-                          <span className="leading-none pt-0.2">{num}</span>
-                          <div className="w-px h-1.5 bg-slate-400" />
-                        </div>
-                      ))}
-                    </div>
-                    <div className="w-16 h-full bg-[#e1dfdd] border-l border-[#8a8886]" />
-                  </div>
-                </div>
-
-                {/* 4. MS Word Paper Canvas */}
-                <div className="p-6 sm:p-10 flex justify-center bg-[#f3f2f1] overflow-x-auto">
-                  <div 
-                    style={{ width: paperSize === 'a4' ? '720px' : '740px' }}
-                    className="bg-white rounded-xs shadow-[0_4px_18px_rgba(0,0,0,0.12),0_1px_3px_rgba(0,0,0,0.08)] border border-[#d2d0ce] p-10 sm:p-14 font-['Calibri',sans-serif] text-[#1e293b] relative min-h-[800px]"
-                  >
-                    {/* Watermark simulation */}
-                    {watermark !== 'NONE' && (
-                      <div className="absolute inset-0 flex items-center justify-center pointer-events-none select-none z-10 opacity-10">
-                        <span className="text-7xl sm:text-8xl font-black text-slate-900 uppercase -rotate-45 tracking-widest border-8 border-slate-900 p-6 rounded-2xl">
-                          {watermark}
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Word Running Header */}
-                    <div className="border-b border-[#cbd5e1] pb-2 mb-8 flex items-center justify-between text-[11px] text-[#64748b]">
-                      <span className="font-bold text-[#1f3864] tracking-tight">{effectiveHeader}</span>
-                      <span className="font-mono text-slate-400 text-[10px]">Header -Section 1-</span>
-                    </div>
-
-                    {/* Rendered Body with Word Typography */}
-                    <div 
-                      className="prose prose-slate max-w-none text-[14.6px] leading-[1.25] text-[#1e293b]"
-                      dangerouslySetInnerHTML={{ __html: markdownToStyledHtml(content) }}
+                {docxBuffer ? (
+                  <div className="h-[580px] w-full overflow-hidden bg-[#f3f2f1]">
+                    <WordDocumentViewer
+                      docxBuffer={docxBuffer}
+                      issues={[]}
+                      selectedIssueId={null}
+                      onSelectIssue={() => {}}
+                      zoomLevel={85}
+                      headerText={effectiveHeader}
+                      footerText={effectiveFooter}
+                      isEditable={false}
                     />
-
-                    {/* Word Running Footer */}
-                    <div className="border-t border-[#cbd5e1] pt-3 mt-12 flex items-center justify-between text-[11px] text-[#64748b]">
-                      <span className="font-medium text-slate-600">{effectiveFooter}</span>
-                      <span className="font-mono font-bold text-[#1f3864]">Page 1 of {estimatedPages}</span>
+                  </div>
+                ) : (
+                  <>
+                    {/* 2. MS Word Ribbon Bar */}
+                    <div className="bg-white border-b border-[#e1dfdd] px-3 py-1.5 flex items-center justify-between text-xs select-none">
+                      <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-1 border-r border-[#edebe9] pr-3 text-[#185abd] font-bold">
+                          <span>Home</span>
+                          <span className="text-slate-500 font-normal ml-2">Insert</span>
+                          <span className="text-slate-500 font-normal ml-2">Layout</span>
+                          <span className="text-slate-500 font-normal ml-2">Review</span>
+                          <span className="text-slate-500 font-normal ml-2">View</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 text-slate-700">
+                          <span className="font-semibold bg-[#f8f9fa] border border-[#d2d0ce] px-2 py-0.5 rounded text-[11px]">Calibri</span>
+                          <span className="font-bold bg-[#f8f9fa] border border-[#d2d0ce] px-1.5 py-0.5 rounded text-[11px]">11</span>
+                          <span className="font-bold px-1">B</span>
+                          <span className="italic px-1">I</span>
+                          <span className="underline px-1">U</span>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-medium hidden sm:block">
+                        Margin: Normal (1.0&quot;) • Size: {paperSize.toUpperCase()}
+                      </div>
                     </div>
-                  </div>
-                </div>
 
-                {/* 5. MS Word Bottom Status Bar */}
-                <div className="bg-[#f3f2f1] border-t border-[#d2d0ce] px-4 py-1.5 flex items-center justify-between text-[11px] text-[#323130] select-none">
-                  <div className="flex items-center gap-4">
-                    <span>Page 1 of {estimatedPages}</span>
-                    <span><strong>{stats.wordCount.toLocaleString()}</strong> words</span>
-                    <span className="hidden sm:inline">English (United States)</span>
-                    <span className="hidden md:inline text-emerald-700 font-medium">✓ Accessibility: Good to go</span>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="bg-white border border-[#d2d0ce] px-2 py-0.5 rounded font-bold">Print Layout</span>
-                    <span className="font-mono font-bold">100%</span>
-                  </div>
-                </div>
+                    {/* 3. MS Word Paper Canvas */}
+                    <div className="p-6 sm:p-10 flex justify-center bg-[#f3f2f1] overflow-x-auto">
+                      <div 
+                        style={{ width: paperSize === 'a4' ? '720px' : '740px' }}
+                        className="bg-white rounded-xs shadow-[0_4px_18px_rgba(0,0,0,0.12),0_1px_3px_rgba(0,0,0,0.08)] border border-[#d2d0ce] p-10 sm:p-14 font-['Calibri',sans-serif] text-[#1e293b] relative min-h-[700px]"
+                      >
+                        {watermark !== 'NONE' && (
+                          <div className="absolute inset-0 flex items-center justify-center pointer-events-none select-none z-10 opacity-10">
+                            <span className="text-7xl sm:text-8xl font-black text-slate-900 uppercase -rotate-45 tracking-widest border-8 border-slate-900 p-6 rounded-2xl">
+                              {watermark}
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="border-b border-[#cbd5e1] pb-2 mb-8 flex items-center justify-between text-[11px] text-[#64748b]">
+                          <span className="font-bold text-[#1f3864] tracking-tight">{effectiveHeader}</span>
+                          <span className="font-mono text-slate-400 text-[10px]">Header -Section 1-</span>
+                        </div>
+
+                        <div 
+                          className="prose prose-slate max-w-none text-[14.6px] leading-[1.25] text-[#1e293b]"
+                          dangerouslySetInnerHTML={{ __html: markdownToStyledHtml(content) }}
+                        />
+
+                        <div className="border-t border-[#cbd5e1] pt-3 mt-12 flex items-center justify-between text-[11px] text-[#64748b]">
+                          <span className="font-medium text-slate-600">{effectiveFooter}</span>
+                          <span className="font-mono font-bold text-[#1f3864]">Page 1 of {estimatedPages}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 4. MS Word Bottom Status Bar */}
+                    <div className="bg-[#f3f2f1] border-t border-[#d2d0ce] px-4 py-1.5 flex items-center justify-between text-[11px] text-[#323130] select-none tabular-nums">
+                      <div className="flex items-center gap-4">
+                        <span>Page 1 of {estimatedPages}</span>
+                        <span><strong>{stats.wordCount.toLocaleString()}</strong> words</span>
+                        <span className="hidden sm:inline">English (United States)</span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="bg-white border border-[#d2d0ce] px-2 py-0.5 rounded font-bold">Print Layout</span>
+                        <span className="font-mono font-bold">100%</span>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               {/* Word Export Action Card */}
               <div className="w-full bg-white rounded-xl p-4 border border-slate-200 flex items-center justify-between shadow-2xs text-xs">
-                <div className="flex items-center gap-4 text-slate-600">
+                <div className="flex items-center gap-4 text-slate-600 tabular-nums">
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Estimated Size</span>
-                    <span className="font-bold text-slate-800">{estimatedSizes.docx}</span>
+                    <span className="text-slate-400 block text-[10px]">Package Size</span>
+                    <span className="font-bold text-slate-800">
+                      {docxBuffer ? `${Math.max(1, Math.round(docxBuffer.byteLength / 1024))} KB` : estimatedSizes.docx}
+                    </span>
                   </div>
                   <div className="h-6 w-px bg-slate-200" />
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Word Pages</span>
-                    <span className="font-bold text-slate-800">~{estimatedPages} pages</span>
+                    <span className="text-slate-400 block text-[10px]">Format Fidelity</span>
+                    <span className="font-bold text-emerald-700">
+                      {docxBuffer ? '100% Native OpenXML' : 'Standard Word (.docx)'}
+                    </span>
                   </div>
                   <div className="h-6 w-px bg-slate-200" />
                   <div>

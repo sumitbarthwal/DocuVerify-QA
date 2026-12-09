@@ -1,16 +1,41 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { QAIssue } from '../types';
-import { renderDocxInContainer, patchDocxArrayBuffer, updateDocxHeaderFooter } from '../services/docxEngineService';
-import { FileText, Loader2, Edit3, Check, Sparkles, Scissors, Undo, Redo, Bold, Italic, Underline, Strikethrough, AlignLeft, AlignCenter, AlignRight, List, ListOrdered } from 'lucide-react';
+import { renderDocxInContainer, syncParagraphEditsInDocx } from '../services/docxEngineService';
+import {
+  FileText,
+  Loader2,
+  Edit3,
+  Check,
+  Bold,
+  Italic,
+  Underline,
+  Strikethrough,
+  AlignLeft,
+  AlignCenter,
+  AlignRight,
+  List,
+  ListOrdered,
+} from 'lucide-react';
+
+export interface DocxInPlacePatchSignal {
+  token: number;
+  replacements: Array<{ oldText: string; newText: string }>;
+  resultBuffer?: ArrayBuffer | null;
+}
 
 interface WordDocumentViewerProps {
   docxBuffer: ArrayBuffer | null;
   onDocxBufferChange?: (buffer: ArrayBuffer) => void;
+  inPlacePatchSignal?: DocxInPlacePatchSignal | null;
   issues: QAIssue[];
   selectedIssueId: string | null;
-  onSelectIssue: (issue: QAIssue, rect: { top: number; bottom: number; left: number; right: number; width: number; height: number }) => void;
+  onSelectIssue: (
+    issue: QAIssue,
+    rect: { top: number; bottom: number; left: number; right: number; width: number; height: number }
+  ) => void;
   zoomLevel: number;
   onPageChange?: (current: number, total: number) => void;
+  onNaturalWidthDetected?: (widthPx: number) => void;
   onContentChange?: (updatedContent: string) => void;
   onOpenHeaderFooterModal?: () => void;
   onApplyFix?: (issue: QAIssue) => void;
@@ -22,33 +47,387 @@ interface WordDocumentViewerProps {
 export function WordDocumentViewer({
   docxBuffer,
   onDocxBufferChange,
+  inPlacePatchSignal,
   issues,
   selectedIssueId,
   onSelectIssue,
   zoomLevel,
   onPageChange,
+  onNaturalWidthDetected,
   onContentChange,
   onOpenHeaderFooterModal,
-  onApplyFix,
-  headerText,
-  footerText,
   isEditable = true,
 }: WordDocumentViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const scrollWrapperRef = useRef<HTMLDivElement>(null);
   const [isRendering, setIsRendering] = useState<boolean>(false);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [pageCount, setPageCount] = useState<number>(1);
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [isDirectEditing, setIsDirectEditing] = useState<boolean>(true);
+  const [naturalPageWidth, setNaturalPageWidth] = useState<number>(816);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
-  const syncTimeoutRef = useRef<any>(null);
-  const isInternalUpdateRef = useRef<boolean>(false);
 
-  // Render docx into DOM whenever docxBuffer changes (unless triggered by internal typing)
+  const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingCooldownRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isUserTypingRef = useRef<boolean>(false);
+  const skipRenderBuffersRef = useRef<WeakSet<ArrayBuffer>>(new WeakSet());
+  const latestBufferRef = useRef<ArrayBuffer | null>(docxBuffer);
+  const highlightRunIdRef = useRef<number>(0);
+  const lastProcessedPatchTokenRef = useRef<number>(0);
+
+  latestBufferRef.current = docxBuffer;
+
+  const extractCleanElementText = (el: Element): string => {
+    return (el.textContent || '').replace(/\u00A0/g, ' ').trim();
+  };
+
+  /**
+   * Captures baseline text on rendered paragraphs/cells so manual edits can be diffed
+   * and synced back into the underlying .docx XML without flattening styles.
+   */
+  const snapshotEditableBlocks = (root: HTMLElement) => {
+    const blocks = root.querySelectorAll('section.docx article p, section.docx article li, section.docx article td, section.docx article th, section.docx article h1, section.docx article h2, section.docx article h3, section.docx article h4');
+    blocks.forEach((blk) => {
+      const el = blk as HTMLElement;
+      if (!el.dataset.origDocxText) {
+        el.dataset.origDocxText = extractCleanElementText(el);
+      }
+    });
+  };
+
+  /**
+   * Handles user input inside the contenteditable Word pages.
+   * Extracts clean markdown audit text, diffs modified paragraphs, and patches docxBuffer
+   * in the background without triggering a full DOM re-render.
+   */
+  const handleDocumentInput = useCallback(() => {
+    setSaveStatus('saving');
+    isUserTypingRef.current = true;
+
+    if (typingCooldownRef.current) {
+      clearTimeout(typingCooldownRef.current);
+    }
+    typingCooldownRef.current = setTimeout(() => {
+      isUserTypingRef.current = false;
+    }, 900);
+
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+    }
+
+    syncTimeoutRef.current = setTimeout(async () => {
+      const root = containerRef.current;
+      if (!root) return;
+
+      // 1. Collect paragraph-level edits for authentic DOCX XML synchronization
+      const edits: Array<{ oldText: string; newText: string }> = [];
+      const trackedBlocks = root.querySelectorAll(
+        'section.docx article p, section.docx article li, section.docx article td, section.docx article th, section.docx article h1, section.docx article h2, section.docx article h3, section.docx article h4'
+      );
+      trackedBlocks.forEach((blk) => {
+        const el = blk as HTMLElement;
+        const prevText = el.dataset.origDocxText;
+        const currText = extractCleanElementText(el);
+        if (prevText !== undefined && prevText !== currText && prevText.length > 0) {
+          edits.push({ oldText: prevText, newText: currText });
+          el.dataset.origDocxText = currText;
+        } else if (prevText === undefined) {
+          el.dataset.origDocxText = currText;
+        }
+      });
+
+      // 2. Sync modified paragraphs back into the active .docx ArrayBuffer (in-place without re-render)
+      if (edits.length > 0 && latestBufferRef.current && onDocxBufferChange) {
+        try {
+          const updatedBuffer = await syncParagraphEditsInDocx(latestBufferRef.current, edits);
+          if (updatedBuffer !== latestBufferRef.current) {
+            skipRenderBuffersRef.current.add(updatedBuffer);
+            latestBufferRef.current = updatedBuffer;
+            onDocxBufferChange(updatedBuffer);
+          }
+        } catch (err) {
+          console.warn('Inline DOCX paragraph sync warning:', err);
+        }
+      }
+
+      // 3. Extract lightweight audit markdown representation for QA Worker
+      const articles = root.querySelectorAll('section.docx article, section.docx');
+      const textLines: string[] = [];
+
+      articles.forEach((art) => {
+        art.childNodes.forEach((node) => {
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const el = node as HTMLElement;
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'header' || tag === 'footer') return;
+
+          if (tag === 'table') {
+            const rows = el.querySelectorAll('tr');
+            rows.forEach((tr, rIdx) => {
+              const cells = Array.from(tr.querySelectorAll('th, td')).map((c) =>
+                (c.textContent || '').trim()
+              );
+              if (cells.length > 0) {
+                textLines.push(`| ${cells.join(' | ')} |`);
+                if (rIdx === 0) {
+                  textLines.push(`| ${cells.map(() => '---').join(' | ')} |`);
+                }
+              }
+            });
+            textLines.push('');
+            return;
+          }
+
+          const text = (el.textContent || '').trim();
+          if (text) {
+            if (tag === 'h1') textLines.push(`# ${text}`);
+            else if (tag === 'h2') textLines.push(`## ${text}`);
+            else if (tag === 'h3') textLines.push(`### ${text}`);
+            else textLines.push(text);
+            textLines.push('');
+          }
+        });
+      });
+
+      const updatedContent = textLines.join('\n').trim();
+      if (updatedContent && onContentChange) {
+        onContentChange(updatedContent);
+      }
+
+      setSaveStatus('saved');
+      setTimeout(() => setSaveStatus('idle'), 2000);
+    }, 550);
+  }, [onContentChange, onDocxBufferChange]);
+
+  /**
+   * Configures contenteditable and delegates header/footer clicks cleanly without injecting
+   * layout-altering child nodes into every page header/footer.
+   */
+  const setupInteractiveWordDocument = useCallback(() => {
+    const root = containerRef.current;
+    if (!root) return;
+
+    const sections = root.querySelectorAll('section.docx');
+    let maxSectionWidth = 0;
+
+    sections.forEach((section) => {
+      const secEl = section as HTMLElement;
+      const measuredW = secEl.offsetWidth || parseFloat(secEl.style.width || '0') || 0;
+      if (measuredW > maxSectionWidth) {
+        maxSectionWidth = measuredW;
+      }
+
+      const article = section.querySelector('article') as HTMLElement | null;
+      if (article) {
+        article.setAttribute('contenteditable', isEditable ? 'true' : 'false');
+        article.setAttribute('spellcheck', 'false');
+        article.style.outline = 'none';
+        article.style.cursor = isEditable ? 'text' : 'default';
+        article.removeEventListener('input', handleDocumentInput);
+        article.addEventListener('input', handleDocumentInput);
+      }
+
+      const header = section.querySelector('header') as HTMLElement | null;
+      if (header) {
+        header.classList.add('word-interactive-hf');
+        header.title = 'Running Header — Click to edit original header across pages';
+      }
+
+      const footer = section.querySelector('footer') as HTMLElement | null;
+      if (footer) {
+        footer.classList.add('word-interactive-hf');
+        footer.title = 'Running Footer — Click to edit original footer across pages';
+      }
+    });
+
+    if (maxSectionWidth > 200) {
+      setNaturalPageWidth(maxSectionWidth);
+      if (onNaturalWidthDetected) {
+        onNaturalWidthDetected(maxSectionWidth);
+      }
+    }
+
+    snapshotEditableBlocks(root);
+  }, [isEditable, handleDocumentInput, onNaturalWidthDetected]);
+
+  /**
+   * Delegated click handler inside rendered Word container: handles QA mark clicks
+   * and running header/footer modal triggers cleanly without per-mark closures bloating memory.
+   */
+  const handleContainerClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const markEl = target.closest('.word-qa-mark') as HTMLElement | null;
+      if (markEl) {
+        e.stopPropagation();
+        const issueId = markEl.getAttribute('data-issue-id');
+        if (issueId) {
+          const found = issues.find((i) => i.id === issueId);
+          if (found) {
+            const rect = markEl.getBoundingClientRect();
+            onSelectIssue(found, {
+              top: rect.top,
+              bottom: rect.bottom,
+              left: rect.left,
+              right: rect.right,
+              width: rect.width,
+              height: rect.height,
+            });
+          }
+        }
+        return;
+      }
+
+      const hfEl = target.closest('section.docx header, section.docx footer');
+      if (hfEl && onOpenHeaderFooterModal) {
+        e.stopPropagation();
+        onOpenHeaderFooterModal();
+      }
+    },
+    [issues, onSelectIssue, onOpenHeaderFooterModal]
+  );
+
+  /**
+   * Applies QA issue highlights lazily across pages (visible pages first, remaining pages in idle frames)
+   * without scanning thousands of DOM nodes synchronously or jumping cursor during typing.
+   */
+  const applyIssueHighlightsIncremental = useCallback(
+    (targetIssues: QAIssue[], currentSelectedId: string | null) => {
+      const root = containerRef.current;
+      if (!root) return;
+
+      // Never mutate text nodes while user is actively typing in contenteditable
+      if (isUserTypingRef.current) return;
+
+      const runId = ++highlightRunIdRef.current;
+
+      // Clear previous marks without calling expensive parent.normalize() unnecessarily if single-node
+      const existingMarks = root.querySelectorAll('.word-qa-mark');
+      existingMarks.forEach((m) => {
+        const parent = m.parentNode;
+        if (parent) {
+          const txt = document.createTextNode(m.textContent || '');
+          parent.replaceChild(txt, m);
+          parent.normalize();
+        }
+      });
+
+      const activeIssues = targetIssues.filter((i) => !i.ignored && (i.originalText || '').trim().length >= 2);
+      if (activeIssues.length === 0) return;
+
+      // Pre-build lowercase needles & map for fast page scanning
+      const issueEntries = activeIssues.map((issue) => ({
+        issue,
+        needleLower: issue.originalText.trim().toLowerCase(),
+      }));
+
+      const sections = Array.from<HTMLElement>(root.querySelectorAll('section.docx'));
+      if (sections.length === 0) return;
+
+      // Prioritize sections nearest/inside scroll viewport first
+      const viewportRect = scrollWrapperRef.current?.getBoundingClientRect();
+      const orderedSections = sections.slice().sort((a, b) => {
+        if (!viewportRect) return 0;
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        const da = Math.abs(ra.top - viewportRect.top);
+        const db = Math.abs(rb.top - viewportRect.top);
+        return da - db;
+      });
+
+      const highlightSection = (section: Element) => {
+        const targetArticle = section.querySelector('article') || section;
+        const fullSectionTextLower = (targetArticle.textContent || '').toLowerCase();
+        // Fast section pre-filter: only check issues whose text actually exists on this page!
+        const candidateIssues = issueEntries.filter((entry) =>
+          fullSectionTextLower.includes(entry.needleLower)
+        );
+        if (candidateIssues.length === 0) return;
+
+        const walker = document.createTreeWalker(targetArticle, NodeFilter.SHOW_TEXT, {
+          acceptNode: (node) => {
+            if (node.parentElement?.closest('header, footer, .docx-comment, mark.word-qa-mark')) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            if (!node.textContent || node.textContent.trim().length < 2) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+
+        const textNodes: Text[] = [];
+        let curr = walker.nextNode();
+        while (curr) {
+          textNodes.push(curr as Text);
+          curr = walker.nextNode();
+        }
+
+        for (const textNode of textNodes) {
+          const nodeText = textNode.nodeValue || '';
+          const nodeLower = nodeText.toLowerCase();
+
+          for (const { issue, needleLower } of candidateIssues) {
+            const matchIndex = nodeLower.indexOf(needleLower);
+            if (matchIndex >= 0 && textNode.parentNode) {
+              try {
+                const matchedStr = nodeText.substring(matchIndex, matchIndex + needleLower.length);
+                const beforeText = nodeText.substring(0, matchIndex);
+                const afterText = nodeText.substring(matchIndex + needleLower.length);
+
+                const mark = document.createElement('mark');
+                mark.className = `word-qa-mark word-qa-${issue.severity.toLowerCase()} ${
+                  currentSelectedId === issue.id ? 'is-selected' : ''
+                }`;
+                mark.id = `page-issue-tag-${issue.id}`;
+                mark.setAttribute('data-issue-id', issue.id);
+                mark.textContent = matchedStr;
+
+                const fragment = document.createDocumentFragment();
+                if (beforeText) fragment.appendChild(document.createTextNode(beforeText));
+                fragment.appendChild(mark);
+                if (afterText) fragment.appendChild(document.createTextNode(afterText));
+
+                textNode.parentNode.replaceChild(fragment, textNode);
+                break;
+              } catch {
+                // Ignore DOM wrap race
+              }
+            }
+          }
+        }
+      };
+
+      let sectionIdx = 0;
+      const processBatch = () => {
+        if (highlightRunIdRef.current !== runId || isUserTypingRef.current) return;
+
+        const sliceStart = performance.now();
+        while (sectionIdx < orderedSections.length) {
+          highlightSection(orderedSections[sectionIdx]);
+          sectionIdx += 1;
+
+          // Keep frame budget under ~10ms so UI scrolling and clicks remain at 60fps
+          if (performance.now() - sliceStart > 10 && sectionIdx < orderedSections.length) {
+            setTimeout(processBatch, 0);
+            return;
+          }
+        }
+      };
+
+      processBatch();
+    },
+    []
+  );
+
+  // Render docx into DOM whenever docxBuffer changes (skipping buffers patched in-place)
   useEffect(() => {
     if (!docxBuffer || !containerRef.current) return;
-    if (isInternalUpdateRef.current) {
-      isInternalUpdateRef.current = false;
+
+    if (skipRenderBuffersRef.current.has(docxBuffer)) {
+      skipRenderBuffersRef.current.delete(docxBuffer);
       return;
     }
 
@@ -63,9 +442,8 @@ export function WordDocumentViewer({
 
         await renderDocxInContainer(docxBuffer, containerRef.current);
 
-        if (isCancelled) return;
+        if (isCancelled || !containerRef.current) return;
 
-        // Detect rendered pages
         const pages = containerRef.current.querySelectorAll('section.docx');
         const count = pages.length > 0 ? pages.length : 1;
         setPageCount(count);
@@ -73,11 +451,8 @@ export function WordDocumentViewer({
           onPageChange(1, count);
         }
 
-        // Configure direct in-place editing on rendered Word pages
         setupInteractiveWordDocument();
-
-        // Apply interactive QA issue highlight marks directly on the rendered Word page text
-        applyIssueHighlights();
+        applyIssueHighlightsIncremental(issues, selectedIssueId);
       } catch (err: any) {
         console.error('Word rendering error:', err);
         if (!isCancelled) {
@@ -97,29 +472,96 @@ export function WordDocumentViewer({
     };
   }, [docxBuffer]);
 
-  // Re-apply issue highlights if issues list or selectedIssueId changes
+  // Apply verified QA fixes directly to the live DOM nodes without wiping docx-preview
+  useEffect(() => {
+    if (!inPlacePatchSignal || !containerRef.current) return;
+    if (inPlacePatchSignal.token === lastProcessedPatchTokenRef.current) return;
+    lastProcessedPatchTokenRef.current = inPlacePatchSignal.token;
+
+    if (inPlacePatchSignal.resultBuffer) {
+      skipRenderBuffersRef.current.add(inPlacePatchSignal.resultBuffer);
+    }
+
+    const root = containerRef.current;
+    const { replacements } = inPlacePatchSignal;
+    if (!replacements || replacements.length === 0) return;
+
+    const articles = root.querySelectorAll('section.docx article, section.docx');
+    articles.forEach((article) => {
+      const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT, {
+        acceptNode: (node) => {
+          if (node.parentElement?.closest('header, footer, .docx-comment')) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      const nodes: Text[] = [];
+      let curr = walker.nextNode();
+      while (curr) {
+        nodes.push(curr as Text);
+        curr = walker.nextNode();
+      }
+
+      for (const textNode of nodes) {
+        let val = textNode.nodeValue || '';
+        let modified = false;
+        for (const { oldText, newText } of replacements) {
+          if (oldText && val.includes(oldText)) {
+            val = val.split(oldText).join(newText);
+            modified = true;
+          }
+        }
+        if (modified) {
+          textNode.nodeValue = val;
+        }
+      }
+    });
+
+    snapshotEditableBlocks(root);
+  }, [inPlacePatchSignal]);
+
+  // Re-apply incremental highlights when issues list changes (not on selection change alone)
   useEffect(() => {
     if (!isRendering && containerRef.current) {
-      applyIssueHighlights();
+      applyIssueHighlightsIncremental(issues, selectedIssueId);
     }
-  }, [issues, selectedIssueId, isRendering]);
+  }, [issues, isRendering, applyIssueHighlightsIncremental]);
 
-  // Track current page based on scroll position in the document container
+  // Lightweight O(1) class toggle when only selectedIssueId changes
   useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+
+    root.querySelectorAll('.word-qa-mark.is-selected').forEach((el) => {
+      el.classList.remove('is-selected');
+    });
+
+    if (selectedIssueId) {
+      const target = root.querySelector(`.word-qa-mark[data-issue-id="${selectedIssueId}"]`);
+      if (target) {
+        target.classList.add('is-selected');
+      }
+    }
+  }, [selectedIssueId]);
+
+  // Track current page based on scroll position
+  useEffect(() => {
+    const wrapper = scrollWrapperRef.current;
     const container = containerRef.current;
-    if (!container) return;
+    if (!wrapper || !container) return;
 
     const handleScroll = () => {
       const pages = container.querySelectorAll('section.docx');
       if (pages.length === 0) return;
 
-      const containerTop = container.getBoundingClientRect().top;
+      const wrapperTop = wrapper.getBoundingClientRect().top;
       let closestPage = 1;
       let minDistance = Infinity;
 
       pages.forEach((page, index) => {
         const rect = page.getBoundingClientRect();
-        const distance = Math.abs(rect.top - containerTop - 40);
+        const distance = Math.abs(rect.top - wrapperTop - 40);
         if (distance < minDistance) {
           minDistance = distance;
           closestPage = index + 1;
@@ -132,244 +574,11 @@ export function WordDocumentViewer({
       }
     };
 
-    container.addEventListener('scroll', handleScroll, { passive: true });
+    wrapper.addEventListener('scroll', handleScroll, { passive: true });
     return () => {
-      container.removeEventListener('scroll', handleScroll);
+      wrapper.removeEventListener('scroll', handleScroll);
     };
   }, [onPageChange, pageCount]);
-
-  /**
-   * Sets up contenteditable and interactive header/footer controls on the rendered Word sections.
-   */
-  const setupInteractiveWordDocument = () => {
-    const root = containerRef.current;
-    if (!root) return;
-
-    const sections = root.querySelectorAll('section.docx');
-    sections.forEach((section, sIdx) => {
-      // 1. Make the article body directly editable
-      const article = section.querySelector('article');
-      if (article) {
-        article.setAttribute('contenteditable', isEditable ? 'true' : 'false');
-        article.setAttribute('spellcheck', 'false');
-        (article as HTMLElement).style.outline = 'none';
-        (article as HTMLElement).style.cursor = 'text';
-
-        // Listen for user text input and edits
-        article.addEventListener('input', handleDocumentInput);
-      }
-
-      // 2. Make Running Header interactive
-      const header = section.querySelector('header');
-      if (header) {
-        header.classList.add('group/word-header', 'relative', 'cursor-pointer');
-        header.title = 'Running Header — Click to edit original header across pages';
-        (header as HTMLElement).style.outline = 'none';
-
-        // Add subtle Edit Badge if not already added
-        if (!header.querySelector('.word-header-edit-badge')) {
-          const badge = document.createElement('button');
-          badge.className = 'word-header-edit-badge opacity-0 group-hover/word-header:opacity-100 transition absolute right-2 top-1 text-[10px] font-semibold text-blue-700 bg-white/90 hover:bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded shadow-2xs flex items-center gap-1 z-10';
-          badge.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg> Edit Header`;
-          badge.onclick = (e) => {
-            e.stopPropagation();
-            if (onOpenHeaderFooterModal) onOpenHeaderFooterModal();
-          };
-          header.appendChild(badge);
-        }
-
-        header.onclick = () => {
-          if (onOpenHeaderFooterModal) onOpenHeaderFooterModal();
-        };
-      }
-
-      // 3. Make Running Footer interactive
-      const footer = section.querySelector('footer');
-      if (footer) {
-        footer.classList.add('group/word-footer', 'relative', 'cursor-pointer');
-        footer.title = 'Running Footer — Click to edit original footer across pages';
-        (footer as HTMLElement).style.outline = 'none';
-
-        if (!footer.querySelector('.word-footer-edit-badge')) {
-          const badge = document.createElement('button');
-          badge.className = 'word-footer-edit-badge opacity-0 group-hover/word-footer:opacity-100 transition absolute right-2 bottom-1 text-[10px] font-semibold text-blue-700 bg-white/90 hover:bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded shadow-2xs flex items-center gap-1 z-10';
-          badge.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg> Edit Footer`;
-          badge.onclick = (e) => {
-            e.stopPropagation();
-            if (onOpenHeaderFooterModal) onOpenHeaderFooterModal();
-          };
-          footer.appendChild(badge);
-        }
-
-        footer.onclick = () => {
-          if (onOpenHeaderFooterModal) onOpenHeaderFooterModal();
-        };
-      }
-    });
-  };
-
-  /**
-   * Handles user input inside the contenteditable Word pages.
-   * Extracts text, updates QA engine, and patches docx buffer seamlessly.
-   */
-  const handleDocumentInput = useCallback(() => {
-    setSaveStatus('saving');
-
-    if (syncTimeoutRef.current) {
-      clearTimeout(syncTimeoutRef.current);
-    }
-
-    syncTimeoutRef.current = setTimeout(() => {
-      const root = containerRef.current;
-      if (!root) return;
-
-      // Extract updated document text representation
-      const articles = root.querySelectorAll('section.docx article, section.docx');
-      const textLines: string[] = [];
-
-      articles.forEach((art) => {
-        art.childNodes.forEach((node) => {
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            const el = node as HTMLElement;
-            const tag = el.tagName.toLowerCase();
-            if (tag === 'header' || tag === 'footer') return;
-
-            if (tag === 'table') {
-              const rows = el.querySelectorAll('tr');
-              rows.forEach((tr, rIdx) => {
-                const cells = Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').trim());
-                if (cells.length > 0) {
-                  textLines.push(`| ${cells.join(' | ')} |`);
-                  if (rIdx === 0) {
-                    textLines.push(`| ${cells.map(() => '---').join(' | ')} |`);
-                  }
-                }
-              });
-              textLines.push('');
-              return;
-            }
-
-            const text = (el.textContent || '').trim();
-            if (text) {
-              if (tag === 'h1') textLines.push(`# ${text}`);
-              else if (tag === 'h2') textLines.push(`## ${text}`);
-              else if (tag === 'h3') textLines.push(`### ${text}`);
-              else textLines.push(text);
-              textLines.push('');
-            }
-          }
-        });
-      });
-
-      const updatedContent = textLines.join('\n').trim();
-      if (updatedContent && onContentChange) {
-        onContentChange(updatedContent);
-      }
-
-      setSaveStatus('saved');
-      setTimeout(() => setSaveStatus('idle'), 2500);
-    }, 450);
-  }, [onContentChange]);
-
-  /**
-   * Scans text nodes inside the rendered Word document sections
-   * and wraps matching text in interactive highlight marks without resetting cursor.
-   */
-  const applyIssueHighlights = () => {
-    const root = containerRef.current;
-    if (!root) return;
-
-    // Remove previous marks
-    const existingMarks = root.querySelectorAll('.word-qa-mark');
-    existingMarks.forEach((m) => {
-      const parent = m.parentNode;
-      if (parent) {
-        parent.replaceChild(document.createTextNode(m.textContent || ''), m);
-        parent.normalize();
-      }
-    });
-
-    if (issues.length === 0) return;
-
-    const activeIssues = issues.filter(i => !i.ignored);
-    if (activeIssues.length === 0) return;
-
-    // Scan text elements inside articles
-    const articles = root.querySelectorAll('section.docx article, section.docx');
-    articles.forEach((article) => {
-      const walker = document.createTreeWalker(
-        article,
-        NodeFilter.SHOW_TEXT,
-        {
-          acceptNode: (node) => {
-            if (node.parentElement?.closest('header, footer, .docx-comment, .word-header-edit-badge, .word-footer-edit-badge')) {
-              return NodeFilter.FILTER_REJECT;
-            }
-            if (!node.textContent || node.textContent.trim().length === 0) {
-              return NodeFilter.FILTER_REJECT;
-            }
-            return NodeFilter.FILTER_ACCEPT;
-          }
-        }
-      );
-
-      const textNodes: Text[] = [];
-      let currentNode = walker.nextNode();
-      while (currentNode) {
-        textNodes.push(currentNode as Text);
-        currentNode = walker.nextNode();
-      }
-
-      for (const textNode of textNodes) {
-        const nodeText = textNode.nodeValue || '';
-
-        for (const issue of activeIssues) {
-          const needle = (issue.originalText || '').trim();
-          if (!needle || needle.length < 2) continue;
-
-          const matchIndex = nodeText.toLowerCase().indexOf(needle.toLowerCase());
-          if (matchIndex >= 0 && textNode.parentNode) {
-            try {
-              const matchedStr = nodeText.substring(matchIndex, matchIndex + needle.length);
-              const beforeText = nodeText.substring(0, matchIndex);
-              const afterText = nodeText.substring(matchIndex + needle.length);
-
-              const mark = document.createElement('mark');
-              mark.className = `word-qa-mark word-qa-${issue.severity.toLowerCase()} ${
-                selectedIssueId === issue.id ? 'is-selected' : ''
-              }`;
-              mark.id = `page-issue-tag-${issue.id}`;
-              mark.setAttribute('data-issue-id', issue.id);
-              mark.textContent = matchedStr;
-
-              mark.onclick = (e) => {
-                e.stopPropagation();
-                const rect = mark.getBoundingClientRect();
-                onSelectIssue(issue, {
-                  top: rect.top,
-                  bottom: rect.bottom,
-                  left: rect.left,
-                  right: rect.right,
-                  width: rect.width,
-                  height: rect.height,
-                });
-              };
-
-              const fragment = document.createDocumentFragment();
-              if (beforeText) fragment.appendChild(document.createTextNode(beforeText));
-              fragment.appendChild(mark);
-              if (afterText) fragment.appendChild(document.createTextNode(afterText));
-
-              textNode.parentNode.replaceChild(fragment, textNode);
-              break;
-            } catch (err) {
-              console.warn('Could not highlight word mark:', err);
-            }
-          }
-        }
-      }
-    });
-  };
 
   /**
    * Applies rich text formatting directly to active selection in the document.
@@ -379,17 +588,16 @@ export function WordDocumentViewer({
     handleDocumentInput();
   };
 
+  const scaledWidthPx = Math.round(naturalPageWidth * (zoomLevel / 100));
+
   return (
     <div className="relative w-full h-full flex flex-col overflow-hidden bg-[#f3f2f1] select-text">
       {/* Authentic In-Place Word Editor Control Ribbon Bar */}
-      <div className="bg-white border-b border-[#d2d0ce] px-3 py-1.5 flex items-center justify-between gap-3 text-xs text-slate-700 shrink-0 shadow-2xs z-20">
+      <div className="bg-white border-b border-[#d2d0ce] px-3 py-1.5 flex items-center justify-between gap-3 text-xs text-slate-700 shrink-0 z-20">
         <div className="flex items-center gap-1.5 flex-wrap">
           <div className="flex items-center gap-1.5 mr-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-            <span className="font-bold text-[#1f3864]">Authentic Word Document</span>
-            <span className="text-[10px] bg-blue-50 text-blue-700 border border-blue-200 px-1.5 py-0.5 rounded font-medium hidden sm:inline">
-              100% Original Formatting
-            </span>
+            <span className="w-2 h-2 rounded-full bg-emerald-600" />
+            <span className="font-semibold text-[#1f3864]">Original Word Layout</span>
           </div>
 
           <div className="h-4 w-px bg-slate-200 mx-0.5" />
@@ -397,28 +605,40 @@ export function WordDocumentViewer({
           {/* Quick Selection Formatting Buttons */}
           <div className="flex items-center gap-0.5">
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('bold'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('bold');
+              }}
               className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 font-bold w-6 h-6 flex items-center justify-center transition"
               title="Bold Selection (Ctrl+B)"
             >
               <Bold className="w-3.5 h-3.5" />
             </button>
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('italic'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('italic');
+              }}
               className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 italic w-6 h-6 flex items-center justify-center transition"
               title="Italic Selection (Ctrl+I)"
             >
               <Italic className="w-3.5 h-3.5" />
             </button>
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('underline'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('underline');
+              }}
               className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
               title="Underline Selection (Ctrl+U)"
             >
               <Underline className="w-3.5 h-3.5" />
             </button>
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('strikeThrough'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('strikeThrough');
+              }}
               className="p-1 hover:bg-[#f3f2f1] active:bg-[#edebe9] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
               title="Strikethrough Selection"
             >
@@ -431,35 +651,50 @@ export function WordDocumentViewer({
           {/* Alignment */}
           <div className="flex items-center gap-0.5 hidden md:flex">
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('justifyLeft'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('justifyLeft');
+              }}
               className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
               title="Align Left"
             >
               <AlignLeft className="w-3.5 h-3.5" />
             </button>
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('justifyCenter'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('justifyCenter');
+              }}
               className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
               title="Align Center"
             >
               <AlignCenter className="w-3.5 h-3.5" />
             </button>
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('justifyRight'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('justifyRight');
+              }}
               className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
               title="Align Right"
             >
               <AlignRight className="w-3.5 h-3.5" />
             </button>
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('insertUnorderedList'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('insertUnorderedList');
+              }}
               className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
               title="Bullet List"
             >
               <List className="w-3.5 h-3.5" />
             </button>
             <button
-              onMouseDown={(e) => { e.preventDefault(); handleExecCommand('insertOrderedList'); }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleExecCommand('insertOrderedList');
+              }}
               className="p-1 hover:bg-[#f3f2f1] rounded text-slate-700 w-6 h-6 flex items-center justify-center transition"
               title="Numbered List"
             >
@@ -468,24 +703,24 @@ export function WordDocumentViewer({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {saveStatus === 'saving' && (
-            <span className="text-[11px] text-blue-600 flex items-center gap-1 font-medium animate-pulse">
+            <span className="text-[11px] text-blue-700 flex items-center gap-1 font-medium">
               <Loader2 className="w-3 h-3 animate-spin" />
-              <span>Saving edits...</span>
+              <span>Syncing edits</span>
             </span>
           )}
           {saveStatus === 'saved' && (
-            <span className="text-[11px] text-emerald-600 flex items-center gap-1 font-medium">
+            <span className="text-[11px] text-emerald-700 flex items-center gap-1 font-medium">
               <Check className="w-3 h-3" />
-              <span>Changes preserved</span>
+              <span>Formatting synced</span>
             </span>
           )}
 
           {onOpenHeaderFooterModal && (
             <button
               onClick={onOpenHeaderFooterModal}
-              className="px-2 py-1 text-[11px] font-semibold text-slate-700 hover:text-blue-700 bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded flex items-center gap-1 transition"
+              className="px-2 py-1 text-[11px] font-semibold text-slate-700 hover:text-blue-700 bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded flex items-center gap-1 transition whitespace-nowrap"
               title="Configure Running Header & Footer fidelity"
             >
               <Edit3 className="w-3 h-3 text-blue-600" />
@@ -493,7 +728,7 @@ export function WordDocumentViewer({
             </button>
           )}
 
-          <div className="text-[11px] text-slate-500 font-mono bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+          <div className="text-[11px] text-slate-600 font-mono tabular-nums bg-slate-100 px-2 py-0.5 rounded border border-slate-200 whitespace-nowrap">
             Page {currentPage} of {pageCount}
           </div>
         </div>
@@ -504,7 +739,7 @@ export function WordDocumentViewer({
         <div className="absolute inset-0 z-30 bg-[#f3f2f1]/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-slate-700">
           <Loader2 className="w-8 h-8 text-[#185abd] animate-spin" />
           <span className="text-sm font-semibold text-[#185abd]">Rendering Original Microsoft Word Layout...</span>
-          <span className="text-xs text-slate-500">Preserving exact headers, footers, tables, fonts, borders, and margins</span>
+          <span className="text-xs text-slate-500">Preserving headers, footers, tables, fonts, borders, and page geometry</span>
         </div>
       )}
 
@@ -518,34 +753,34 @@ export function WordDocumentViewer({
         </div>
       )}
 
-      {/* Zoomable Word Canvas with Unclipped Horizontal & Vertical Scrolling */}
-      <div className="w-full flex-1 overflow-x-auto overflow-y-auto bg-[#f3f2f1] select-text">
-        <div 
-          style={{ minWidth: `${Math.round(816 * (zoomLevel / 100)) + 48}px` }}
+      {/* Responsive Zoomable Word Canvas respecting native Word section dimensions */}
+      <div ref={scrollWrapperRef} className="w-full flex-1 overflow-x-auto overflow-y-auto bg-[#f3f2f1] select-text">
+        <div
+          style={{ minWidth: `${scaledWidthPx + 48}px` }}
           className="w-full min-h-full flex flex-col items-center py-6 px-4"
         >
-          <div 
-            style={{ width: `${Math.round(816 * (zoomLevel / 100))}px`, minWidth: `${Math.round(816 * (zoomLevel / 100))}px` }}
+          <div
+            style={{ width: `${scaledWidthPx}px`, minWidth: `${scaledWidthPx}px` }}
             className="flex flex-col items-center relative"
           >
-            <div 
+            <div
               style={{
                 transform: `scale(${zoomLevel / 100})`,
-                transformOrigin: 'top left',
-                width: '816px',
+                transformOrigin: 'top center',
               }}
               className="transition-transform duration-150 flex flex-col items-center"
             >
-              <div 
-                ref={containerRef} 
-                className="word-docx-preview-root w-full flex flex-col items-center"
+              <div
+                ref={containerRef}
+                onClick={handleContainerClick}
+                className="word-docx-preview-root flex flex-col items-center"
               />
             </div>
           </div>
         </div>
       </div>
 
-      {/* Clean styles to enhance docx-preview without overriding original formatting */}
+      {/* Minimal wrapper styling: strictly preserve docx-preview native fonts, spacing, borders, widths, and margins */}
       <style>{`
         .word-docx-preview-root .docx-wrapper {
           background: transparent !important;
@@ -553,59 +788,57 @@ export function WordDocumentViewer({
           display: flex !important;
           flex-direction: column !important;
           align-items: center !important;
-          width: 100% !important;
         }
 
         .word-docx-preview-root section.docx {
           background: #ffffff !important;
           box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.12), 0 2px 6px -1px rgba(0, 0, 0, 0.08) !important;
-          margin-bottom: 28px !important;
-          border-radius: 2px !important;
+          margin-bottom: 24px !important;
           border: 1px solid #d2d0ce !important;
           position: relative !important;
-          line-height: 1.35 !important;
         }
 
         .word-docx-preview-root section.docx article[contenteditable="true"] {
           outline: none !important;
         }
 
-        /* Interactive QA issue highlight marks */
+        .word-docx-preview-root section.docx .word-interactive-hf {
+          cursor: pointer;
+          transition: outline 0.15s ease;
+        }
+        .word-docx-preview-root section.docx .word-interactive-hf:hover {
+          outline: 1px dashed #2563eb;
+        }
+
+        /* Interactive QA issue highlight marks (inherits font family, weight, and spacing) */
         .word-qa-mark {
-          cursor: pointer !important;
-          padding: 1px 3px !important;
-          border-radius: 3px !important;
-          font-weight: 500 !important;
-          transition: all 0.15s ease !important;
-          text-decoration: none !important;
+          cursor: pointer;
+          border-radius: 2px;
+          transition: background-color 0.15s ease;
+          text-decoration: none;
         }
         .word-qa-mark.word-qa-critical {
-          background-color: #fee2e2 !important;
-          color: #991b1b !important;
-          border-bottom: 2px solid #ef4444 !important;
+          background-color: rgba(254, 226, 226, 0.85);
+          border-bottom: 2px solid #ef4444;
         }
         .word-qa-mark.word-qa-warning {
-          background-color: #fef3c7 !important;
-          color: #92400e !important;
-          border-bottom: 2px solid #f59e0b !important;
+          background-color: rgba(254, 243, 199, 0.85);
+          border-bottom: 2px solid #f59e0b;
         }
         .word-qa-mark.word-qa-suggestion {
-          background-color: #dbeafe !important;
-          color: #1e40af !important;
-          border-bottom: 2px solid #3b82f6 !important;
+          background-color: rgba(219, 234, 254, 0.85);
+          border-bottom: 2px solid #3b82f6;
         }
         .word-qa-mark.word-qa-consistency {
-          background-color: #f3e8ff !important;
-          color: #6b21a8 !important;
-          border-bottom: 2px solid #a855f7 !important;
+          background-color: rgba(243, 232, 255, 0.85);
+          border-bottom: 2px solid #a855f7;
         }
         .word-qa-mark:hover {
-          filter: brightness(0.95) !important;
-          box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.4) !important;
+          filter: brightness(0.95);
         }
         .word-qa-mark.is-selected {
-          outline: 2.5px solid #2563eb !important;
-          box-shadow: 0 0 8px rgba(37, 99, 235, 0.45) !important;
+          outline: 2px solid #2563eb;
+          box-shadow: 0 0 6px rgba(37, 99, 235, 0.4);
         }
       `}</style>
     </div>

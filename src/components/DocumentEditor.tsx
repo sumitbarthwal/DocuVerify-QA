@@ -31,6 +31,7 @@ import {
 import { QAIssue, ReportStats } from '../types';
 import { autoFormatDocumentText } from '../services/uniformityRules';
 import { DocumentPageView } from './DocumentPageView';
+import { WordDocumentViewer, DocxInPlacePatchSignal } from './WordDocumentViewer';
 import { FloatingFixBox } from './FloatingFixBox';
 import { DocumentPhotoViewer } from './DocumentPhotoViewer';
 
@@ -45,6 +46,7 @@ interface DocumentEditorProps {
   footerText?: string;
   docxBuffer?: ArrayBuffer | null;
   onDocxBufferChange?: (buffer: ArrayBuffer) => void;
+  inPlacePatchSignal?: DocxInPlacePatchSignal | null;
   images?: Array<{ name: string; dataUrl: string }>;
   onOpenHeaderFooterModal?: () => void;
   onApplyFix?: (issue: QAIssue) => void;
@@ -56,6 +58,7 @@ interface DocumentEditorProps {
   onApplyAllVerified?: () => void;
   onTriggerAiScan?: () => void;
   isAiScanning?: boolean;
+  isQaScanning?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
@@ -74,6 +77,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   footerText,
   docxBuffer,
   onDocxBufferChange,
+  inPlacePatchSignal,
   images,
   onOpenHeaderFooterModal,
   onApplyFix,
@@ -85,6 +89,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   onApplyAllVerified,
   onTriggerAiScan,
   isAiScanning,
+  isQaScanning,
   canUndo,
   canRedo,
   onUndo,
@@ -203,10 +208,17 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
     }
   };
 
-  // Calculate lines for gutter and page estimation
-  const lineCount = Math.max(1, (content.match(/\n/g) || []).length + 1);
-  const lineNumbers = Array.from({ length: lineCount }, (_, i) => i + 1);
-  const explicitBreaksCount = (content.match(/^\s*(?:---|\*\*\*|___)\s*$/gm) || []).length;
+  // Calculate lines lazily only when raw editor or split view needs line numbers
+  const lineCount = React.useMemo(() => Math.max(1, (content.match(/\n/g) || []).length + 1), [content]);
+  const lineNumbers = React.useMemo(() => {
+    if (viewMode !== 'edit' && viewMode !== 'split') return [];
+    const cap = viewMode === 'split' ? Math.min(lineCount, 300) : Math.min(lineCount, 4000);
+    return Array.from({ length: cap }, (_, i) => i + 1);
+  }, [lineCount, viewMode]);
+  const explicitBreaksCount = React.useMemo(
+    () => (content.match(/^\s*(?:---|\*\*\*|___)\s*$/gm) || []).length,
+    [content]
+  );
   const estimatedPagesCount = Math.max(1, Math.ceil(lineCount / 48) + explicitBreaksCount);
 
   // Jump to issue in Textarea editor
@@ -542,6 +554,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
             footerText={footerText}
             docxBuffer={docxBuffer}
             onDocxBufferChange={onDocxBufferChange}
+            inPlacePatchSignal={inPlacePatchSignal}
             images={images}
             onOpenHeaderFooterModal={onOpenHeaderFooterModal}
             onApplyFix={onApplyFix}
@@ -552,6 +565,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
             onApplyAllVerified={onApplyAllVerified}
             onTriggerAiScan={onTriggerAiScan}
             isAiScanning={isAiScanning}
+            isQaScanning={isQaScanning}
             canUndo={canUndo}
             canRedo={canRedo}
             onUndo={onUndo}
@@ -568,14 +582,16 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                   <Edit3 className="w-3.5 h-3.5 text-blue-600" />
                   <span>Markdown / Raw Source</span>
                 </span>
-                <span className="text-[11px] text-slate-400 font-normal">Auto-syncs right</span>
+                <span className="text-[11px] text-slate-500 font-normal">
+                  {isQaScanning ? 'Analyzing...' : 'Auto-syncs right'}
+                </span>
               </div>
               <div className="flex-1 relative flex overflow-hidden">
                 <div
                   ref={lineNumbersRef}
-                  className="w-11 bg-slate-50 border-r border-slate-200/80 py-3 select-none overflow-hidden text-right pr-2 font-mono text-xs text-slate-400"
+                  className="w-11 bg-slate-50 border-r border-slate-200/80 py-3 select-none overflow-hidden text-right pr-2 font-mono text-xs text-slate-400 tabular-nums"
                 >
-                  {lineNumbers.slice(0, 300).map((num) => (
+                  {lineNumbers.map((num) => (
                     <div key={num} className="leading-6">
                       {num}
                     </div>
@@ -584,6 +600,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                 <textarea
                   value={content}
                   onChange={(e) => onChange(e.target.value)}
+                  onScroll={handleScroll}
                   placeholder="Write or edit document here..."
                   className="w-full h-full p-3 outline-hidden resize-none font-['Plus_Jakarta_Sans',sans-serif] text-slate-800 text-[14px] leading-6 bg-white overflow-y-auto selection:bg-blue-100"
                   spellCheck={false}
@@ -598,9 +615,9 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                   <FileText className="w-3.5 h-3.5 text-[#185abd]" />
                   <span className="font-bold text-[#185abd]">Microsoft Word Live Preview</span>
                 </span>
-                <span className="text-[11px] font-medium text-emerald-700 flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  Live Synchronized
+                <span className="text-[11px] font-medium text-emerald-700 flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-600" />
+                  <span>Live Synchronized</span>
                 </span>
               </div>
               <div className="flex-1 overflow-hidden">
@@ -615,6 +632,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                   footerText={footerText}
                   docxBuffer={docxBuffer}
                   onDocxBufferChange={onDocxBufferChange}
+                  inPlacePatchSignal={inPlacePatchSignal}
                   images={images}
                   onOpenHeaderFooterModal={onOpenHeaderFooterModal}
                   onApplyFix={onApplyFix}
@@ -625,6 +643,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                   onApplyAllVerified={onApplyAllVerified}
                   onTriggerAiScan={onTriggerAiScan}
                   isAiScanning={isAiScanning}
+                  isQaScanning={isQaScanning}
                   canUndo={canUndo}
                   canRedo={canRedo}
                   onUndo={onUndo}
@@ -678,8 +697,45 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
               />
             </div>
           </>
+        ) : docxBuffer ? (
+          /* Authentic Formatted Audit Overlay for Uploaded Word (.docx) Documents */
+          <div
+            className="flex-1 flex flex-col overflow-hidden bg-[#f3f2f1] relative"
+            onClick={() => {
+              if (overlayActiveIssue) {
+                setOverlayActiveIssue(null);
+                setOverlayTargetRect(null);
+                onSelectIssue(null);
+              }
+            }}
+          >
+            <div className="px-4 py-2 bg-white border-b border-slate-200 flex items-center justify-between text-xs text-slate-600 shrink-0">
+              <span className="font-semibold text-slate-800">Audit Overlay Mode — Original Formatting Preserved</span>
+              <span>Click any highlighted issue directly inside the formatted Word pages</span>
+            </div>
+            <div className="flex-1 overflow-hidden">
+              <WordDocumentViewer
+                docxBuffer={docxBuffer}
+                onDocxBufferChange={onDocxBufferChange}
+                inPlacePatchSignal={inPlacePatchSignal}
+                issues={issues}
+                selectedIssueId={selectedIssueId}
+                onSelectIssue={(issue, rect) => {
+                  onSelectIssue(issue.id);
+                  setOverlayActiveIssue(issue);
+                  setOverlayTargetRect(rect);
+                }}
+                zoomLevel={100}
+                onContentChange={onChange}
+                onOpenHeaderFooterModal={onOpenHeaderFooterModal}
+                headerText={headerText}
+                footerText={footerText}
+                isEditable={false}
+              />
+            </div>
+          </div>
         ) : (
-          /* Audit Overlay View: Visual highlight of issues in context */
+          /* Audit Overlay View: Visual highlight of issues in context for plain/PDF/markdown files */
           <div 
             ref={previewContainerRef}
             className="flex-1 p-6 overflow-y-auto bg-white text-slate-800 text-[15px] leading-relaxed relative"
@@ -768,7 +824,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
 
       {/* Editor Footer / Document Statistics Bar */}
       <div className="px-4 py-2 border-t border-slate-200 bg-slate-50 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4 select-none">
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-4 tabular-nums">
           <div className="flex items-center gap-1.5" title="Total Words">
             <FileText className="w-3.5 h-3.5 text-slate-400" />
             <span className="font-semibold text-slate-700">{stats.wordCount.toLocaleString()}</span> words
@@ -781,9 +837,12 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
             <BookOpen className="w-3.5 h-3.5 text-slate-400" />
             <span>{stats.readability.readingEase}</span>
           </div>
+          {isQaScanning && (
+            <span className="text-blue-700 font-medium">Analyzing document...</span>
+          )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 tabular-nums">
           <div className="flex items-center gap-1 text-[11px]">
             <span className="w-2 h-2 rounded-full bg-rose-500" />
             <span>{issues.filter(i => i.severity === 'critical').length} Critical</span>
